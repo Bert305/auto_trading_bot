@@ -62,6 +62,7 @@ class RiskConfig:
 
 @dataclass(frozen=True)
 class StorageConfig:
+    backend: str
     sqlite_path: Path
     store_market_bars: bool
     kill_switch_path: Path
@@ -145,6 +146,8 @@ def _validate(s: Settings) -> None:
     require(bool(s.watchlist), "watchlist must not be empty")
     require(len(set(s.watchlist)) == len(s.watchlist), "watchlist contains duplicates")
     require(all(w and w == w.strip().upper() for w in s.watchlist), "symbols must be uppercase")
+
+    require(s.storage.backend in ("supabase", "sqlite"), "storage.backend must be supabase or sqlite")
 
     st = s.strategy
     require(bool(st.id.strip()), "strategy.id must not be empty")

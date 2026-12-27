@@ -6,6 +6,7 @@ import argparse
 import logging
 import sys
 import uuid
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from .broker import MockBroker
 from .config import DEFAULT_CONFIG, PROJECT_ROOT, ConfigError, Settings, load_settings
 from .engine import TradingEngine
 from .market_data import SCENARIOS, build_scenario
+from .postgres_storage import PostgresStorage, database_url_from_env
 from .reporting import session_report
 from .scheduler import (
     ET,
@@ -25,9 +27,16 @@ from .scheduler import (
     SystemClock,
     adjacent_session,
 )
-from .storage import SQLiteStorage
+from .storage import SQLiteStorage, SqlStorage, StorageError
 
 DEFAULT_SIM_DATE = date(2026, 6, 16)
+
+
+def open_storage(settings: Settings, strategy_id: str) -> SqlStorage:
+    """Open the configured database. Never falls back to the other one."""
+    if settings.storage.backend == "supabase":
+        return PostgresStorage(database_url_from_env(), strategy_id)
+    return SQLiteStorage(settings.storage.sqlite_path, strategy_id)
 
 
 def simulate(settings: Settings, scenario: str, day: date) -> int:
@@ -48,7 +57,7 @@ def simulate(settings: Settings, scenario: str, day: date) -> int:
     # Each simulation gets its own ledger, so runs never affect one another.
     run_id = uuid.uuid4().hex
     strategy_id = f"{settings.strategy.id}:sim:{run_id}"
-    storage = SQLiteStorage(settings.storage.sqlite_path, strategy_id)
+    storage = open_storage(settings, strategy_id)
     engine = TradingEngine(
         settings, session, clock, calendar, data, broker, storage, strategy_id, run_id
     )
@@ -69,9 +78,29 @@ def simulate(settings: Settings, scenario: str, day: date) -> int:
             status = "INTERRUPTED"
         engine.shutdown(status)
         print(session_report(engine))
+    except StorageError:
+        held = ", ".join(f"{p.qty} {s}" for s, p in engine.ledger.positions.items())
+        print(f"Session aborted. Last known open positions: {held or 'none'}", file=sys.stderr)
+        raise
     finally:
         storage.close()
     return 0 if status == "COMPLETED" else 130
+
+
+def check_database(settings: Settings) -> int:
+    """Read-only check of the live connection, privileges and RLS."""
+    if settings.storage.backend != "supabase":
+        print("storage.backend is sqlite; there is no Supabase connection to check.")
+        return 0
+    storage = PostgresStorage(database_url_from_env(), "db-check")
+    try:
+        report = storage.security_report()
+    finally:
+        storage.close()
+    print("Connected to the database.")
+    for description, passed in report:
+        print(f"  {'PASS' if passed else 'FAIL'}  {description}")
+    return 0 if all(passed for _, passed in report) else 1
 
 
 def show_session(settings: Settings) -> int:
@@ -110,8 +139,12 @@ def _parser() -> argparse.ArgumentParser:
         prog="trading-bot", description="Paper-only trading research bot (Phase 1: offline)."
     )
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument(
+        "--storage", choices=("supabase", "sqlite"), help="override storage.backend for this command"
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check", help="validate the settings file")
+    commands.add_parser("db-check", help="test the Supabase connection and its security")
     commands.add_parser("session", help="show today's or the next exchange session")
     sim = commands.add_parser("simulate", help="run one simulated session instantly")
     sim.add_argument("--scenario", choices=sorted(SCENARIOS), default="demo")
@@ -138,9 +171,14 @@ def main(argv: list[str] | None = None) -> int:
     load_dotenv(PROJECT_ROOT / ".env")
     try:
         settings = load_settings(args.config)
+        if args.storage:
+            settings = replace(settings, storage=replace(settings.storage, backend=args.storage))
         if args.command == "check":
-            print(f"Settings OK. Mode: {settings.mode}. Watchlist: {', '.join(settings.watchlist)}")
+            print(f"Settings OK. Mode: {settings.mode}. Storage: {settings.storage.backend}. "
+                  f"Watchlist: {', '.join(settings.watchlist)}")
             return 0
+        if args.command == "db-check":
+            return check_database(settings)
         if args.command == "session":
             return show_session(settings)
         if args.command == "kill-switch":
@@ -150,6 +188,9 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, CalendarError) as exc:
         print(f"Cannot start: {exc}", file=sys.stderr)
         return 2
+    except StorageError as exc:
+        print(f"Database problem: {exc}", file=sys.stderr)
+        return 3
 
 
 if __name__ == "__main__":

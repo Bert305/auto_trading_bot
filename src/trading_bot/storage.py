@@ -1,9 +1,15 @@
-"""Persistence interface and its SQLite implementation."""
+"""Persistence interface, shared SQL, and the SQLite implementation.
+
+The Supabase implementation is in postgres_storage.py. Both run the queries in
+`SqlStorage`, so tests against SQLite exercise the same logic.
+"""
 
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable
+from abc import ABC, abstractmethod
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -15,6 +21,14 @@ from .models import Bar, Fill, Order, OrderStatus, OrderType, Side, Signal
 from .portfolio import Position
 
 MIGRATIONS = PROJECT_ROOT / "migrations" / "sqlite"
+
+
+class StorageError(RuntimeError):
+    """The database refused an operation or is set up incorrectly."""
+
+
+class StorageUnavailable(StorageError):
+    """The connection failed, so the last write may or may not have happened."""
 
 
 class DuplicateOrderError(RuntimeError):
@@ -43,6 +57,14 @@ class RiskEvent:
 class Storage(Protocol):
     """All reads and writes are scoped to one strategy ledger."""
 
+    def ensure_connected(self) -> None:
+        """Reconnect if needed, or raise StorageUnavailable."""
+        ...
+
+    def transaction(self) -> AbstractContextManager[None]:
+        """Group writes so that either all of them are saved or none are."""
+        ...
+
     def start_run(self, run_id: str, mode: str, now: datetime) -> None: ...
     def finish_run(self, run_id: str, status: str, now: datetime) -> None: ...
     def save_bars(self, run_id: str, bars: Iterable[Bar]) -> None: ...
@@ -63,18 +85,194 @@ class Storage(Protocol):
     def close(self) -> None: ...
 
 
-def _ts(value: datetime) -> str:
-    if value.tzinfo is None:
-        raise ValueError("refusing to store a naive datetime")
-    return value.astimezone(UTC).isoformat()
+class SqlStorage(ABC):
+    """Queries shared by both databases, written with `?` placeholders."""
+
+    _insertion_order: str  # column giving the order in which rows were added
+
+    def __init__(self, strategy_id: str) -> None:
+        self.strategy_id = strategy_id
+
+    @abstractmethod
+    def _run(self, sql: str, values: Sequence[Any] = ()) -> Any:
+        """Execute one statement and return its cursor."""
+
+    @abstractmethod
+    def transaction(self) -> AbstractContextManager[None]: ...
+
+    @abstractmethod
+    def ensure_connected(self) -> None: ...
+
+    @abstractmethod
+    def close(self) -> None: ...
+
+    def start_run(self, run_id: str, mode: str, now: datetime) -> None:
+        self._run(
+            "INSERT INTO strategy_runs (run_id, strategy_id, mode, started_at, status)"
+            " VALUES (?, ?, ?, ?, 'RUNNING')",
+            (run_id, self.strategy_id, mode, now),
+        )
+
+    def finish_run(self, run_id: str, status: str, now: datetime) -> None:
+        self._run(
+            "UPDATE strategy_runs SET status = ?, finished_at = ? WHERE run_id = ?",
+            (status, now, run_id),
+        )
+
+    def save_bars(self, run_id: str, bars: Iterable[Bar]) -> None:
+        with self.transaction():
+            for b in bars:
+                self._run(
+                    "INSERT INTO market_bars (symbol, bar_start, bar_end, open, high, low, close,"
+                    " volume, run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    " ON CONFLICT (run_id, symbol, bar_start) DO NOTHING",
+                    (b.symbol, b.start, b.end, b.open, b.high, b.low, b.close, b.volume, run_id),
+                )
+
+    def save_signal(self, run_id: str, signal: Signal, now: datetime) -> None:
+        self._run(
+            "INSERT INTO signals (strategy_id, run_id, symbol, bar_end, action, price,"
+            " reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (strategy_id, symbol, bar_end, action) DO NOTHING",
+            (self.strategy_id, run_id, signal.symbol, signal.bar_end, signal.action,
+             signal.price, signal.reason, now),
+        )
+
+    def insert_order(self, run_id: str, order: Order) -> None:
+        inserted = self._run(
+            "INSERT INTO orders (client_order_id, broker_order_id, strategy_id, run_id,"
+            " session_date, symbol, side, order_type, qty, limit_price, filled_qty, status,"
+            " reason, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (client_order_id) DO NOTHING",
+            (order.client_order_id, order.broker_order_id, self.strategy_id, run_id,
+             order.session_date, order.symbol, order.side, order.order_type, order.qty,
+             order.limit_price, order.filled_qty, order.status, order.reason,
+             order.created_at, order.created_at),
+        )
+        if inserted.rowcount != 1:
+            raise DuplicateOrderError(order.client_order_id)
+
+    def update_order(self, order: Order, now: datetime) -> None:
+        self._run(
+            "UPDATE orders SET broker_order_id = ?, filled_qty = ?, status = ?, updated_at = ?"
+            " WHERE client_order_id = ?",
+            (order.broker_order_id, order.filled_qty, order.status, now, order.client_order_id),
+        )
+
+    def get_order(self, client_order_id: str) -> Order | None:
+        row = self._run(
+            "SELECT * FROM orders WHERE client_order_id = ?", (client_order_id,)
+        ).fetchone()
+        return _order(row) if row else None
+
+    def orders(self) -> list[Order]:
+        rows = self._run(
+            "SELECT * FROM orders WHERE strategy_id = ?"
+            f" ORDER BY created_at, {self._insertion_order}",
+            (self.strategy_id,),
+        )
+        return [_order(row) for row in rows]
+
+    def save_fill(self, fill: Fill) -> bool:
+        """Record a fill once. Returns False if it was already recorded."""
+        inserted = self._run(
+            "INSERT INTO fills (fill_id, client_order_id, strategy_id, symbol, side, qty, price,"
+            " filled_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (fill_id) DO NOTHING",
+            (fill.fill_id, fill.client_order_id, self.strategy_id, fill.symbol, fill.side,
+             fill.qty, fill.price, fill.filled_at),
+        )
+        return inserted.rowcount == 1
+
+    def fills(self) -> list[Fill]:
+        rows = self._run(
+            "SELECT * FROM fills WHERE strategy_id = ?"
+            f" ORDER BY filled_at, {self._insertion_order}",
+            (self.strategy_id,),
+        )
+        return [
+            Fill(r["fill_id"], r["client_order_id"], r["symbol"], Side(r["side"]),
+                 _dec(r["qty"]), _dec(r["price"]), _time(r["filled_at"]))
+            for r in rows
+        ]
+
+    def save_snapshot(self, run_id: str, p: Position, mark: Decimal, now: datetime) -> None:
+        self._run(
+            "INSERT INTO positions_snapshots (strategy_id, run_id, symbol, qty, avg_price,"
+            " mark_price, peak_price, opened_at, captured_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (self.strategy_id, run_id, p.symbol, p.qty, p.avg_price, mark, p.peak_price,
+             p.opened_at, now),
+        )
+
+    def last_peak(self, symbol: str, opened_at: datetime) -> Decimal | None:
+        row = self._run(
+            "SELECT peak_price FROM positions_snapshots WHERE strategy_id = ? AND symbol = ?"
+            " AND opened_at = ? ORDER BY id DESC LIMIT 1",
+            (self.strategy_id, symbol, opened_at),
+        ).fetchone()
+        return _dec(row["peak_price"]) if row else None
+
+    def get_daily(self, day: date) -> DailyRecord | None:
+        return self._daily("session_date = ?", day)
+
+    def previous_daily(self, day: date) -> DailyRecord | None:
+        return self._daily("session_date < ?", day)
+
+    def _daily(self, condition: str, day: date) -> DailyRecord | None:
+        r = self._run(
+            f"SELECT * FROM daily_performance WHERE strategy_id = ? AND {condition}"
+            " ORDER BY session_date DESC LIMIT 1",
+            (self.strategy_id, day),
+        ).fetchone()
+        if not r:
+            return None
+        return DailyRecord(
+            _day(r["session_date"]), _dec(r["baseline_equity"]), _dec(r["ending_equity"]),
+            _dec(r["realized_pnl"]), _dec(r["unrealized_pnl"]), bool(r["loss_locked"]),
+        )
+
+    def save_daily(self, record: DailyRecord, now: datetime) -> None:
+        # The baseline is written once per session and the lock never clears,
+        # so restarting cannot reset the daily loss threshold.
+        self._run(
+            "INSERT INTO daily_performance (strategy_id, session_date, baseline_equity,"
+            " ending_equity, realized_pnl, unrealized_pnl, loss_locked, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (strategy_id, session_date) DO UPDATE SET"
+            " ending_equity = excluded.ending_equity, realized_pnl = excluded.realized_pnl,"
+            " unrealized_pnl = excluded.unrealized_pnl, updated_at = excluded.updated_at,"
+            " loss_locked = daily_performance.loss_locked OR excluded.loss_locked",
+            (self.strategy_id, record.session_date, record.baseline_equity, record.ending_equity,
+             record.realized_pnl, record.unrealized_pnl, record.loss_locked, now),
+        )
+
+    def save_event(self, run_id: str, event: RiskEvent) -> None:
+        self._run(
+            "INSERT INTO risk_events (strategy_id, run_id, kind, severity, symbol, message,"
+            " occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (self.strategy_id, run_id, event.kind, event.severity, event.symbol, event.message,
+             event.occurred_at),
+        )
+
+    def events(self, run_id: str) -> list[RiskEvent]:
+        rows = self._run("SELECT * FROM risk_events WHERE run_id = ? ORDER BY id", (run_id,))
+        return [
+            RiskEvent(r["kind"], r["severity"], r["symbol"], r["message"], _time(r["occurred_at"]))
+            for r in rows
+        ]
 
 
-class SQLiteStorage:
+class SQLiteStorage(SqlStorage):
+    """Offline storage for tests and development without Supabase."""
+
+    _insertion_order = "rowid"
+
     def __init__(self, path: Path | str, strategy_id: str) -> None:
+        super().__init__(strategy_id)
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.strategy_id = strategy_id
-        self._db = sqlite3.connect(path)
+        # isolation_level=None: each statement commits unless inside transaction().
+        self._db = sqlite3.connect(path, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
         self._migrate()
@@ -93,177 +291,74 @@ class SQLiteStorage:
                     f"INSERT INTO schema_migrations VALUES ('{file.name}');\nCOMMIT;"
                 )
 
-    def _write(self, sql: str, values: tuple[Any, ...]) -> int:
-        with self._db:
-            return self._db.execute(sql, values).rowcount
-
-    def start_run(self, run_id: str, mode: str, now: datetime) -> None:
-        self._write(
-            "INSERT INTO strategy_runs VALUES (?, ?, ?, ?, NULL, 'RUNNING')",
-            (run_id, self.strategy_id, mode, _ts(now)),
-        )
-
-    def finish_run(self, run_id: str, status: str, now: datetime) -> None:
-        self._write(
-            "UPDATE strategy_runs SET status = ?, finished_at = ? WHERE run_id = ?",
-            (status, _ts(now), run_id),
-        )
-
-    def save_bars(self, run_id: str, bars: Iterable[Bar]) -> None:
-        with self._db:
-            self._db.executemany(
-                "INSERT OR IGNORE INTO market_bars VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (b.symbol, _ts(b.start), _ts(b.end), str(b.open), str(b.high), str(b.low),
-                     str(b.close), b.volume, run_id)
-                    for b in bars
-                ],
-            )
-
-    def save_signal(self, run_id: str, signal: Signal, now: datetime) -> None:
-        self._write(
-            "INSERT OR IGNORE INTO signals (strategy_id, run_id, symbol, bar_end, action, price,"
-            " reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (self.strategy_id, run_id, signal.symbol, _ts(signal.bar_end), signal.action,
-             str(signal.price), signal.reason, _ts(now)),
-        )
-
-    def insert_order(self, run_id: str, order: Order) -> None:
-        limit = None if order.limit_price is None else str(order.limit_price)
+    def _run(self, sql: str, values: Sequence[Any] = ()) -> sqlite3.Cursor:
         try:
-            self._write(
-                "INSERT INTO orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (order.client_order_id, order.broker_order_id, self.strategy_id, run_id,
-                 order.session_date.isoformat(), order.symbol, order.side, order.order_type,
-                 str(order.qty), limit, str(order.filled_qty), order.status, order.reason,
-                 _ts(order.created_at), _ts(order.created_at)),
-            )
-        except sqlite3.IntegrityError as exc:
-            if self.get_order(order.client_order_id):
-                raise DuplicateOrderError(order.client_order_id) from exc
+            return self._db.execute(sql, [_to_sqlite(v) for v in values])
+        except sqlite3.OperationalError as exc:  # locked, disk full, I/O error
+            raise StorageUnavailable(f"SQLite: {exc}") from exc
+        except sqlite3.Error as exc:
+            raise StorageError(f"SQLite: {exc}") from exc
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        self._run("BEGIN IMMEDIATE")
+        try:
+            yield
+            self._run("COMMIT")
+        except BaseException:
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
             raise
 
-    def update_order(self, order: Order, now: datetime) -> None:
-        self._write(
-            "UPDATE orders SET broker_order_id = ?, filled_qty = ?, status = ?, updated_at = ?"
-            " WHERE client_order_id = ?",
-            (order.broker_order_id, str(order.filled_qty), order.status, _ts(now),
-             order.client_order_id),
-        )
-
-    def get_order(self, client_order_id: str) -> Order | None:
-        row = self._db.execute(
-            "SELECT * FROM orders WHERE client_order_id = ?", (client_order_id,)
-        ).fetchone()
-        return _order(row) if row else None
-
-    def orders(self) -> list[Order]:
-        rows = self._db.execute(
-            "SELECT * FROM orders WHERE strategy_id = ? ORDER BY created_at, rowid",
-            (self.strategy_id,),
-        )
-        return [_order(row) for row in rows]
-
-    def save_fill(self, fill: Fill) -> bool:
-        return 1 == self._write(
-            "INSERT INTO fills VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (fill_id) DO NOTHING",
-            (fill.fill_id, fill.client_order_id, self.strategy_id, fill.symbol, fill.side,
-             str(fill.qty), str(fill.price), _ts(fill.filled_at)),
-        )
-
-    def fills(self) -> list[Fill]:
-        rows = self._db.execute(
-            "SELECT * FROM fills WHERE strategy_id = ? ORDER BY filled_at, rowid",
-            (self.strategy_id,),
-        )
-        return [
-            Fill(r["fill_id"], r["client_order_id"], r["symbol"], Side(r["side"]),
-                 Decimal(r["qty"]), Decimal(r["price"]), datetime.fromisoformat(r["filled_at"]))
-            for r in rows
-        ]
-
-    def save_snapshot(self, run_id: str, p: Position, mark: Decimal, now: datetime) -> None:
-        self._write(
-            "INSERT INTO positions_snapshots (strategy_id, run_id, symbol, qty, avg_price,"
-            " mark_price, peak_price, opened_at, captured_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (self.strategy_id, run_id, p.symbol, str(p.qty), str(p.avg_price), str(mark),
-             str(p.peak_price), _ts(p.opened_at), _ts(now)),
-        )
-
-    def last_peak(self, symbol: str, opened_at: datetime) -> Decimal | None:
-        row = self._db.execute(
-            "SELECT peak_price FROM positions_snapshots WHERE strategy_id = ? AND symbol = ?"
-            " AND opened_at = ? ORDER BY id DESC LIMIT 1",
-            (self.strategy_id, symbol, _ts(opened_at)),
-        ).fetchone()
-        return Decimal(row["peak_price"]) if row else None
-
-    def get_daily(self, day: date) -> DailyRecord | None:
-        return self._daily("session_date = ?", day)
-
-    def previous_daily(self, day: date) -> DailyRecord | None:
-        return self._daily("session_date < ?", day)
-
-    def _daily(self, condition: str, day: date) -> DailyRecord | None:
-        row = self._db.execute(
-            f"SELECT * FROM daily_performance WHERE strategy_id = ? AND {condition}"
-            " ORDER BY session_date DESC LIMIT 1",
-            (self.strategy_id, day.isoformat()),
-        ).fetchone()
-        if not row:
-            return None
-        return DailyRecord(
-            date.fromisoformat(row["session_date"]), Decimal(row["baseline_equity"]),
-            Decimal(row["ending_equity"]), Decimal(row["realized_pnl"]),
-            Decimal(row["unrealized_pnl"]), bool(row["loss_locked"]),
-        )
-
-    def save_daily(self, record: DailyRecord, now: datetime) -> None:
-        # The baseline is written once per session and the lock never clears,
-        # so restarting cannot reset the daily loss threshold.
-        self._write(
-            "INSERT INTO daily_performance VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT (strategy_id, session_date) DO UPDATE SET"
-            " ending_equity = excluded.ending_equity, realized_pnl = excluded.realized_pnl,"
-            " unrealized_pnl = excluded.unrealized_pnl, updated_at = excluded.updated_at,"
-            " loss_locked = MAX(loss_locked, excluded.loss_locked)",
-            (self.strategy_id, record.session_date.isoformat(), str(record.baseline_equity),
-             str(record.ending_equity), str(record.realized_pnl), str(record.unrealized_pnl),
-             int(record.loss_locked), _ts(now)),
-        )
-
-    def save_event(self, run_id: str, event: RiskEvent) -> None:
-        self._write(
-            "INSERT INTO risk_events (strategy_id, run_id, kind, severity, symbol, message,"
-            " occurred_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (self.strategy_id, run_id, event.kind, event.severity, event.symbol, event.message,
-             _ts(event.occurred_at)),
-        )
-
-    def events(self, run_id: str) -> list[RiskEvent]:
-        rows = self._db.execute("SELECT * FROM risk_events WHERE run_id = ? ORDER BY id", (run_id,))
-        return [
-            RiskEvent(r["kind"], r["severity"], r["symbol"], r["message"],
-                      datetime.fromisoformat(r["occurred_at"]))
-            for r in rows
-        ]
+    def ensure_connected(self) -> None:
+        self._run("SELECT 1")
 
     def close(self) -> None:
         self._db.close()
 
 
-def _order(r: sqlite3.Row) -> Order:
+def _to_sqlite(value: Any) -> Any:
+    """SQLite has no decimal or time types, so store exact text."""
+    if isinstance(value, datetime):
+        return require_aware(value).astimezone(UTC).isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    return value
+
+
+def require_aware(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        raise ValueError("refusing to store a naive datetime")
+    return value
+
+
+# SQLite returns text; PostgreSQL returns Decimal, datetime and date directly.
+def _dec(value: Any) -> Decimal:
+    return value if isinstance(value, Decimal) else Decimal(value)
+
+
+def _time(value: Any) -> datetime:
+    return (value if isinstance(value, datetime) else datetime.fromisoformat(value)).astimezone(UTC)
+
+
+def _day(value: Any) -> date:
+    return value if isinstance(value, date) else date.fromisoformat(value)
+
+
+def _order(r: Any) -> Order:
     return Order(
         client_order_id=r["client_order_id"],
         symbol=r["symbol"],
         side=Side(r["side"]),
         order_type=OrderType(r["order_type"]),
-        qty=Decimal(r["qty"]),
-        limit_price=None if r["limit_price"] is None else Decimal(r["limit_price"]),
-        session_date=date.fromisoformat(r["session_date"]),
-        created_at=datetime.fromisoformat(r["created_at"]),
+        qty=_dec(r["qty"]),
+        limit_price=None if r["limit_price"] is None else _dec(r["limit_price"]),
+        session_date=_day(r["session_date"]),
+        created_at=_time(r["created_at"]),
         reason=r["reason"],
         status=OrderStatus(r["status"]),
         broker_order_id=r["broker_order_id"],
-        filled_qty=Decimal(r["filled_qty"]),
+        filled_qty=_dec(r["filled_qty"]),
     )

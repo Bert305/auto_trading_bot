@@ -67,18 +67,23 @@ def _sync_orders(
                 result.issues.append(f"order {order.client_order_id} is unresolved at the broker")
             continue
 
-        imported = ZERO
-        for fill in broker.list_fills(order.client_order_id):
-            imported += fill.qty
-            storage.save_fill(fill)
+        fills = broker.list_fills(order.client_order_id)
+        complete = sum((f.qty for f in fills), ZERO) == remote.filled_qty
+        # Fills and the order's new status are saved together. Otherwise a crash
+        # could mark an order finished while one of its fills was missing.
+        with storage.transaction():
+            for fill in fills:
+                storage.save_fill(fill)
+            if complete:
+                storage.update_order(
+                    replace(order, status=remote.status, filled_qty=remote.filled_qty,
+                            broker_order_id=remote.broker_order_id),
+                    now,
+                )
+        # The in-memory ledger changes only after the database has committed.
+        for fill in fills:
             if ledger.apply_fill(fill):
                 result.new_fills.append(fill)
-        if imported != remote.filled_qty:
-            # Keep the order open locally so the next pass fetches the rest.
+        if not complete:
+            # Still open locally, so the next pass fetches the rest.
             result.issues.append(f"order {order.client_order_id}: fill details are incomplete")
-            continue
-        storage.update_order(
-            replace(order, status=remote.status, filled_qty=remote.filled_qty,
-                    broker_order_id=remote.broker_order_id),
-            now,
-        )

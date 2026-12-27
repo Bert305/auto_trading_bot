@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = [
     "PyYAML==6.0.5",
+    "psycopg[binary]==3.3.11",
     "python-dotenv==1.2.5",
     "tzdata==2026.6",
 ]
@@ -25,4 +26,5 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["postgres: needs TEST_DATABASE_URL pointing at a local PostgreSQL server"]
 addopts = "-q"

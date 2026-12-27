@@ -16,10 +16,18 @@ from .models import ZERO, Action, Bar, Order, OrderStatus, OrderType, Side, Sign
 from .portfolio import Ledger
 from .reconciliation import ReconcileResult, reconcile
 from .scheduler import ET, Calendar, Clock, Phase, Session, SessionPlan, settlement_date
-from .storage import DailyRecord, DuplicateOrderError, RiskEvent, Storage
+from .storage import (
+    DailyRecord,
+    DuplicateOrderError,
+    RiskEvent,
+    Storage,
+    StorageUnavailable,
+)
 from .strategy import PositionView, evaluate
 
 log = logging.getLogger(__name__)
+
+MAX_STORAGE_FAILURES = 3  # consecutive steps without a database before stopping
 
 
 class TradingEngine:
@@ -45,10 +53,9 @@ class TradingEngine:
         self.interval = timedelta(minutes=settings.strategy.bar_minutes)
         self.order_prefix = f"tb-{_digest(strategy_id, 8)}-"
         self.marks: dict[str, Decimal] = {}
-        self.ledger = Ledger(
-            settings.risk.initial_allocation,
-            lambda day: settlement_date(calendar, day, settings.risk.settlement_days),
-        )
+        self.calendar = calendar
+        self.ledger = self._new_ledger()
+        self._storage_failures = 0
         self._active_alerts: set[tuple[str, str | None]] = set()
         self._last_step: datetime | None = None
         self.daily: DailyRecord
@@ -58,11 +65,7 @@ class TradingEngine:
         """Rebuild state from storage, then reconcile before anything else."""
         now = self.clock.now()
         self.storage.start_run(self.run_id, self.settings.mode, now)
-        for fill in self.storage.fills():
-            self.ledger.apply_fill(fill)
-        for position in self.ledger.positions.values():
-            saved = self.storage.last_peak(position.symbol, position.opened_at)
-            position.peak_price = max(position.peak_price, saved or ZERO)
+        self._rebuild_ledger()
 
         day = self.plan.session.date
         existing = self.storage.get_daily(day)
@@ -79,9 +82,51 @@ class TradingEngine:
         self._reconcile(now)
         self._say(now, f"started; baseline equity ${self.daily.baseline_equity:.2f}")
 
+    def _new_ledger(self) -> Ledger:
+        risk_cfg = self.settings.risk
+        return Ledger(
+            risk_cfg.initial_allocation,
+            lambda day: settlement_date(self.calendar, day, risk_cfg.settlement_days),
+        )
+
+    def _rebuild_ledger(self) -> None:
+        ledger = self._new_ledger()
+        for fill in self.storage.fills():
+            ledger.apply_fill(fill)
+        for symbol, position in ledger.positions.items():
+            saved = self.storage.last_peak(symbol, position.opened_at) or ZERO
+            known = self.ledger.positions.get(symbol)
+            if known and known.opened_at == position.opened_at:
+                saved = max(saved, known.peak_price)
+            position.peak_price = max(position.peak_price, saved)
+        self.ledger = ledger
+
     def step(self) -> None:
-        """Run once per completed bar."""
+        """Run once per completed bar.
+
+        Without the database nothing can be recorded, so no order is sent. The
+        step is abandoned and the next one starts from freshly loaded state.
+        """
         now = self.clock.now()
+        try:
+            self.storage.ensure_connected()
+            if self._storage_failures:
+                # A commit may have succeeded although its reply was lost.
+                self._rebuild_ledger()
+            self._step(now)
+        except StorageUnavailable as exc:
+            self._storage_failures += 1
+            self._say(now, f"DATABASE UNAVAILABLE, no orders sent and client-side exits are NOT "
+                      f"running: {exc}", logging.ERROR)
+            if self._storage_failures >= MAX_STORAGE_FAILURES:
+                raise
+            return
+        if self._storage_failures:
+            self._event(now, "DATABASE_OUTAGE", "CRITICAL", None,
+                        f"recovered after {self._storage_failures} abandoned step(s)")
+            self._storage_failures = 0
+
+    def _step(self, now: datetime) -> None:
         phase = self.plan.phase_at(now)
         if self._last_step and now - self._last_step > 2 * self.interval:
             self._event(now, "LOOP_GAP", "WARNING", None,
@@ -106,9 +151,10 @@ class TradingEngine:
             self._handle_exits(now, bars, checks, recon)
             self._handle_entries(now, phase, bars, checks, recon, killed, priced)
 
-        for symbol, position in self.ledger.positions.items():
-            if symbol in self.marks:
-                self.storage.save_snapshot(self.run_id, position, self.marks[symbol], now)
+        with self.storage.transaction():
+            for symbol, position in self.ledger.positions.items():
+                if symbol in self.marks:
+                    self.storage.save_snapshot(self.run_id, position, self.marks[symbol], now)
 
     def shutdown(self, status: str) -> None:
         """Never liquidates. Leaves positions open and reports them.
@@ -116,6 +162,7 @@ class TradingEngine:
         Working entries are cancelled because nothing would guard their fills.
         """
         now = self.clock.now()
+        self.storage.ensure_connected()
         self._cancel_entries(now, everything=True)
         self._reconcile(now)
         for symbol, position in self.ledger.positions.items():
@@ -169,10 +216,8 @@ class TradingEngine:
             return  # keep the last trustworthy valuation
         equity = self.ledger.equity(self.marks)
         hit = risk.loss_threshold_hit(equity, self.daily.baseline_equity, self.settings.risk)
-        if hit and not self.daily.loss_locked:
-            self._event(now, "DAILY_LOSS_LOCK", "CRITICAL", None,
-                        f"strategy P&L ${equity - self.daily.baseline_equity:.2f}; "
-                        "new entries blocked for the rest of the session")
+        newly_locked = hit and not self.daily.loss_locked
+        # Set in memory first: a failed save must never leave entries unlocked.
         self.daily = replace(
             self.daily,
             ending_equity=equity,
@@ -180,7 +225,12 @@ class TradingEngine:
             unrealized_pnl=self.ledger.unrealized(self.marks),
             loss_locked=self.daily.loss_locked or hit,
         )
-        self.storage.save_daily(self.daily, now)
+        with self.storage.transaction():
+            self.storage.save_daily(self.daily, now)
+            if newly_locked:
+                self._event(now, "DAILY_LOSS_LOCK", "CRITICAL", None,
+                            f"strategy P&L ${equity - self.daily.baseline_equity:.2f}; "
+                            "new entries blocked for the rest of the session")
 
     # --- orders ------------------------------------------------------------
     def _working(self, side: Side | None = None, symbol: str | None = None) -> list[Order]:

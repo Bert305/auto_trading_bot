@@ -9,7 +9,7 @@ The initial goal is to test a hypothetical $200 stock portfolio using Alpaca pap
 - Python 3.11 or 3.12 (choose a version compatible with dependencies)
 - alpaca-py for brokerage and market data
 - Pandas and NumPy for indicators and data processing
-- Supabase/PostgreSQL for persistent records; SQLite as an optional local development fallback
+- Supabase/PostgreSQL for persistent records, through psycopg; SQLite for tests and offline development
 - LangChain for later AI research orchestration
 - Ollama for optional local inference; Claude API as an optional paid alternative
 - Backtrader for later historical testing
@@ -59,6 +59,16 @@ Example configurable test values, not financial recommendations:
 - Paper endpoint only, enforced at startup and in the broker adapter. No live mode toggle in MVP. Default to dry-run/mock broker; paper order submission requires explicit opt-in and validated paper credentials.
 
 ## 7. Data and persistence
+Supabase PostgreSQL is the system of record; the trading engine runs locally. Rules for this layer:
+- Connect directly with psycopg through the session pooler (port 5432). Do not use supabase-py for ledger data: its JSON numbers lose decimal precision and it has no multi-statement transactions.
+- The bot logs in as `trading_bot` and switches to `service_role`. RLS is on for all eight tables with no policies. `anon` and `authenticated` get nothing. `service_role` gets SELECT, INSERT and column-limited UPDATE, never DELETE.
+- Save an order in its own committed write before submitting it. Save fills and the matching order status in one transaction. Change the in-memory ledger only after the commit.
+- Never retry a failed write blindly. On a database outage, send no orders, then reconnect and rebuild state from storage. Never switch to SQLite automatically.
+- Put shared queries in `SqlStorage` in `storage.py`. Any schema change needs a new numbered file in both `migrations/sqlite/` and `migrations/postgres/`; never edit an applied migration.
+- The user runs PostgreSQL migrations in the Supabase SQL Editor. The bot has no rights to change the schema.
+- Tests run on SQLite, and also on a local PostgreSQL when `TEST_DATABASE_URL` is set. Never point tests at Supabase.
+- Supabase MCP access is read-only and project-scoped. Never read, print or request the contents of `.env`, and never give database credentials to an LLM or frontend.
+
 Provide SQL migrations for tables: strategy_runs, market_bars (optional retention), signals, orders, fills, positions_snapshots, daily_performance, risk_events. Include timestamps in UTC, strategy/run IDs, unique broker/client order IDs, status and numeric monetary fields. Store no credentials or sensitive account details in logs. Use Decimal or appropriately precise numeric handling for money and fractional quantities. Use a dedicated database role and appropriate access controls. Keep database operations behind an interface so local tests require no external service.
 
 ## 8. Suggested repository layout
@@ -83,18 +93,25 @@ agentic-ai-trading-platform/
     broker.py
     reconciliation.py
     storage.py
+    postgres_storage.py     # Supabase
+    engine.py
+    models.py
     reporting.py
     agents/                 # later
   migrations/
+    sqlite/
+    postgres/               # run in the Supabase SQL Editor
   tests/
   data/                     # local, gitignored
 ```
 
-Use a clean module layout and provide an executable entry point. Do not commit .env, API keys, local databases or logs. Include an .env.example with placeholder names only, such as ALPACA_API_KEY, ALPACA_SECRET_KEY, SUPABASE_URL, SUPABASE_KEY and optional LLM configuration. Do not print secrets. Use least-privilege credentials.
+Use a clean module layout and provide an executable entry point. Do not commit .env, API keys, local databases or logs. Include an .env.example with placeholder names only, such as ALPACA_API_KEY, ALPACA_SECRET_KEY, SUPABASE_DB_URL and optional LLM configuration. Do not print secrets. Use least-privilege credentials.
 
 ## 9. Development phases
+Status: Phase 1 is complete, and the Supabase part of Phase 2 is built. Alpaca integration has not started.
+
 1. MVP scaffold: config validation, timezone-aware session scheduling, mock market data, mock broker, deterministic strategy, virtual portfolio, risk controls, local persistence, CLI, logging and unit tests.
-2. Alpaca paper integration: verify SDK, market data entitlement, order support, reconciliation, persistent idempotency, paper-only enforcement, calendar and clock integration. Add Supabase migration and adapter.
+2. Alpaca paper integration: verify SDK, market data entitlement, order support, reconciliation, persistent idempotency, paper-only enforcement, calendar and clock integration. (Supabase migration and adapter: done.)
 3. Backtesting: historical data, fees/spread/slippage assumptions, out-of-sample testing, benchmark comparison, drawdown, turnover and trade metrics. Paper results and backtests do not guarantee real results.
 4. Optional AI research: LangChain + Ollama or Claude, structured outputs, rate limits, caching, cost limits and prompt-injection defenses. No AI order authority.
 5. Streamlit dashboard: read-only portfolio, signals, orders, fills, realized/unrealized P&L, risk events, session status and estimated operating costs.

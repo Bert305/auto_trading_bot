@@ -1,12 +1,15 @@
 """Whole-engine behavior. DIP signals at bar 5 and fills during bar 6."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal as D
 
+import pytest
 from conftest import DIP, FIVE
 
 from trading_bot.models import OrderStatus, Side
+from trading_bot.storage import StorageUnavailable
 
 CRASH = [*DIP, "96", "80"]
 
@@ -180,3 +183,78 @@ def test_sleep_gap_is_reported(harness):
     h.clock.set(h.clock.now() + 6 * FIVE)
     h.engine.step()
     assert "LOOP_GAP" in h.kinds()
+
+
+# --- database failures ------------------------------------------------------
+def fail_once(monkeypatch, storage, method, after=False):
+    """Break one call: before it runs, or after it succeeded (a lost reply)."""
+    original = getattr(storage, method)
+
+    def broken(*args, **kwargs):
+        monkeypatch.setattr(storage, method, original)
+        if after:
+            original(*args, **kwargs)
+        raise StorageUnavailable("simulated outage")
+
+    monkeypatch.setattr(storage, method, broken)
+
+
+def test_order_that_cannot_be_recorded_is_never_sent(harness, monkeypatch):
+    h = harness({"DEMO1": DIP})
+    h.run(4)
+    fail_once(monkeypatch, h.storage, "insert_order")
+    h.run(3)
+    assert not h.orders() and not h.broker.positions
+    assert "DATABASE_OUTAGE" in h.kinds()
+
+
+def test_failure_right_after_submission_does_not_duplicate(harness, monkeypatch):
+    h = harness({"DEMO1": DIP})
+    h.run(4)
+    fail_once(monkeypatch, h.storage, "update_order")
+    h.run(1)
+    assert [o.status for o in h.orders()] == [OrderStatus.PENDING_SUBMIT]
+    h.run(2)
+    assert [o.status for o in h.orders()] == [OrderStatus.FILLED]
+    assert h.engine.ledger.positions["DEMO1"].qty == h.broker.positions["DEMO1"]
+
+
+def test_fill_and_order_status_are_saved_together(harness, monkeypatch):
+    h = harness({"DEMO1": DIP})
+    h.run(5)
+    fail_once(monkeypatch, h.storage, "update_order")  # after save_fill, same transaction
+    h.run(1)
+    assert not h.storage.fills() and not h.engine.ledger.positions
+    h.run(1)
+    assert len(h.storage.fills()) == 1 and "DEMO1" in h.engine.ledger.positions
+
+
+def test_commit_with_a_lost_reply_is_recovered(harness, monkeypatch):
+    h = harness({"DEMO1": DIP})
+    h.run(5)
+    original = h.storage.transaction
+
+    @contextmanager
+    def commit_then_drop():
+        monkeypatch.setattr(h.storage, "transaction", original)
+        with original():
+            yield
+        raise StorageUnavailable("simulated lost reply")
+
+    monkeypatch.setattr(h.storage, "transaction", commit_then_drop)
+    h.run(1)
+    assert len(h.storage.fills()) == 1 and not h.engine.ledger.positions
+    h.run(1)
+    assert h.engine.ledger.positions["DEMO1"].qty == h.broker.positions["DEMO1"]
+
+
+def test_long_outage_stops_the_session(harness, monkeypatch):
+    h = harness({"DEMO1": DIP})
+
+    def down():
+        raise StorageUnavailable("simulated outage")
+
+    monkeypatch.setattr(h.storage, "ensure_connected", down)
+    h.run(2)
+    with pytest.raises(StorageUnavailable):
+        h.run(1)

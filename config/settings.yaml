@@ -37,6 +37,7 @@ risk:
   settlement_days: 1         # T+1: sale proceeds are not reusable until then
 
 storage:
-  sqlite_path: data/trading_bot.db
+  backend: supabase          # or sqlite for offline use; never switches by itself
+  sqlite_path: data/trading_bot.db   # used only by the sqlite backend
   store_market_bars: false
   kill_switch_path: data/KILL_SWITCH
