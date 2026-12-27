@@ -1,9 +1,12 @@
-"""Deterministic risk gate. Pure functions; every refusal carries its reasons."""
+"""Deterministic entry gate. Pure functions; every refusal carries its reasons.
+
+Exits never pass through here, so no entry limit can hold one back.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_DOWN, ROUND_UP, Decimal
 
 from .config import RiskConfig
 from .models import ZERO
@@ -22,7 +25,8 @@ class EntryContext:
     data_problem: str | None
     unpriced_positions: bool
     blocking_issues: tuple[str, ...]  # unresolved orders, mismatches, disconnects
-    unprotected_overnight: tuple[str, ...]
+    unprotected: tuple[str, ...]  # held without a full protective stop
+    stop_refused_today: bool
     already_exposed: bool  # position or working order in this symbol
     duplicate_signal: bool
     open_exposures: int  # positions plus symbols with a working entry order
@@ -54,8 +58,10 @@ def check_entry(ctx: EntryContext, cfg: RiskConfig) -> EntryDecision:
         reasons.append(ctx.data_problem)
     if ctx.unpriced_positions:
         reasons.append("an open position has no valid price, so daily P&L is unknown")
-    if ctx.unprotected_overnight:
-        reasons.append(f"unprotected overnight positions: {', '.join(ctx.unprotected_overnight)}")
+    if ctx.unprotected:
+        reasons.append(f"positions without a working stop: {', '.join(ctx.unprotected)}")
+    if ctx.stop_refused_today:
+        reasons.append("the broker refused a protective stop today")
     if ctx.already_exposed:
         reasons.append("already holding or ordering this symbol")
     if ctx.duplicate_signal:
@@ -84,21 +90,6 @@ def loss_threshold_hit(equity: Decimal, baseline: Decimal, cfg: RiskConfig) -> b
     return equity - baseline <= -cfg.daily_loss_limit
 
 
-def check_exit(
-    *,
-    market_open: bool,
-    broker_connected: bool,
-    working_orders: bool,
-    sellable_qty: Decimal,
-) -> tuple[str, ...]:
-    """Exits skip every entry limit, the loss lock and the kill switch."""
-    reasons = []
-    if not market_open:
-        reasons.append("market is closed (no extended-hours orders)")
-    if not broker_connected:
-        reasons.append("broker is unavailable")
-    if working_orders:
-        reasons.append("another order for this symbol is still unresolved")
-    if sellable_qty <= 0:
-        reasons.append("broker reports no shares to sell")
-    return tuple(reasons)
+def protective_stop_price(avg_price: Decimal, stop_loss_pct: Decimal) -> Decimal:
+    """Whole cents, rounded up: the stop is never looser than configured."""
+    return (avg_price * (1 - stop_loss_pct)).quantize(CENT, ROUND_UP)

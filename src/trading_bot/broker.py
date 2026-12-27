@@ -1,16 +1,14 @@
-"""Broker interface, offline mock, and the Phase 2 Alpaca paper stub."""
+"""Broker interface and the offline mock. The real adapter is alpaca_broker.py."""
 
 from __future__ import annotations
 
-from collections.abc import Collection
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Literal, Protocol
 
-from .config import assert_paper_endpoint
 from .market_data import MarketData
-from .models import ZERO, Bar, BrokerOrder, Fill, Order, OrderStatus, OrderType, Side
+from .models import ZERO, Bar, BrokerOrder, Fill, Order, OrderStatus, OrderType, Purpose, Side
 from .scheduler import Clock
 
 PRICE_STEP = Decimal("0.0001")
@@ -25,21 +23,19 @@ class OrderRejected(RuntimeError):
 
 
 class Broker(Protocol):
-    is_simulation: bool
-
     def submit_order(self, order: Order) -> BrokerOrder: ...
     def get_order(self, client_order_id: str) -> BrokerOrder | None: ...
     def list_open_orders(self) -> list[BrokerOrder]: ...
     def list_fills(self, client_order_id: str) -> list[Fill]: ...
-    def cancel_order(self, client_order_id: str) -> None: ...
     def get_positions(self) -> dict[str, Decimal]: ...
+    def market_open(self) -> bool: ...
 
-    def can_protect(self, symbol: str, qty: Decimal) -> bool:
-        """Can the broker itself hold a protective exit for this quantity?"""
+    def cancel_order(self, client_order_id: str) -> None:
+        """Request cancellation. Only reconciliation shows whether it happened."""
         ...
 
-    def protected_symbols(self) -> Collection[str]:
-        """Symbols with a verified, broker-held protective order right now."""
+    def entry_problem(self, symbol: str) -> str | None:
+        """Why this symbol or account cannot be used for a purchase, if so."""
         ...
 
 
@@ -48,11 +44,11 @@ class MockBroker:
 
     An order placed at time T can only fill on bars that start at or after T.
     Fills use the bar's open plus adverse slippage; buys never exceed their
-    limit. Real fills will differ. Test hooks: `next_submit` and
+    limit. A stop triggers when the bar's low reaches it and fills at the stop,
+    or at the open if the price jumped past it. Open sells reserve their shares.
+    Real fills will differ. Test hooks: `next_submit`, `refuse`,
     `first_fill_fraction` and `connected`.
     """
-
-    is_simulation = True
 
     def __init__(self, data: MarketData, clock: Clock, slippage_bps: Decimal = ZERO) -> None:
         self._data = data
@@ -66,6 +62,7 @@ class MockBroker:
         self.positions: dict[str, Decimal] = {}
         self.connected = True
         self.next_submit: Literal["ok", "reject", "timeout_accepted", "timeout_lost"] = "ok"
+        self.refuse: set[Purpose] = set()
         self.first_fill_fraction = Decimal(1)
 
     def _check_connection(self) -> None:
@@ -75,14 +72,20 @@ class MockBroker:
     def submit_order(self, order: Order) -> BrokerOrder:
         self._check_connection()
         behavior, self.next_submit = self.next_submit, "ok"
-        if behavior == "reject":
+        if behavior == "reject" or order.purpose in self.refuse:
             raise OrderRejected("simulated rejection")
         if behavior == "timeout_lost":
             raise BrokerError("simulated timeout; order never arrived")
         if order.client_order_id in self._orders:
             raise OrderRejected("client_order_id must be unique")
-        if order.side is Side.SELL and order.qty > self.positions.get(order.symbol, ZERO):
-            raise OrderRejected("short selling is not allowed")
+        if order.side is Side.SELL:
+            reserved = sum(
+                (o.qty - o.filled_qty for o in self._orders.values()
+                 if o.symbol == order.symbol and o.side is Side.SELL and not o.status.is_terminal),
+                ZERO,
+            )
+            if order.qty > self.positions.get(order.symbol, ZERO) - reserved:
+                raise OrderRejected("insufficient quantity available")
         accepted = BrokerOrder(
             order.client_order_id, f"mock-{order.client_order_id}", order.symbol,
             order.side, order.qty, OrderStatus.ACCEPTED, ZERO,
@@ -116,11 +119,11 @@ class MockBroker:
         self._check_connection()
         return dict(self.positions)
 
-    def can_protect(self, symbol: str, qty: Decimal) -> bool:
-        return False
+    def market_open(self) -> bool:
+        return True
 
-    def protected_symbols(self) -> Collection[str]:
-        return ()
+    def entry_problem(self, symbol: str) -> str | None:
+        return None
 
     # --- simulation driver ---
     def advance(self, now: datetime) -> None:
@@ -140,7 +143,13 @@ class MockBroker:
 
     def _match(self, client_id: str, request: Order, bar: Bar) -> None:
         sign = 1 if request.side is Side.BUY else -1
-        price = (bar.open * (1 + sign * self._slippage)).quantize(PRICE_STEP)
+        base = bar.open
+        if request.order_type is OrderType.STOP:
+            assert request.stop_price is not None and request.side is Side.SELL
+            if bar.low > request.stop_price:
+                return
+            base = min(bar.open, request.stop_price)
+        price = (base * (1 + sign * self._slippage)).quantize(PRICE_STEP)
         if request.order_type is OrderType.LIMIT:
             assert request.limit_price is not None and request.side is Side.BUY
             if price > request.limit_price:
@@ -162,13 +171,3 @@ class MockBroker:
         self.positions[request.symbol] = held
         if held == 0:
             del self.positions[request.symbol]
-
-
-class AlpacaPaperBroker:
-    """INTEGRATION STUB for Phase 2. It cannot connect or place orders."""
-
-    is_simulation = False
-
-    def __init__(self, endpoint: str) -> None:
-        assert_paper_endpoint(endpoint)
-        raise NotImplementedError("Alpaca paper trading arrives in Phase 2")

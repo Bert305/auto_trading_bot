@@ -1,4 +1,13 @@
-"""One trading session: reconcile, value, protect, exit, then consider entries."""
+"""One trading session: reconcile, value, exit or protect, then consider entries.
+
+`step` runs once per completed bar and does everything. `tick` runs every few
+seconds in between and only looks after orders, protective stops and exits.
+
+Each open position is always in one of two situations: covered by a protective
+stop held at the broker, or being sold. Only one sell order may exist at a time,
+so switching between them means cancelling, waiting for the broker to confirm,
+and only then placing the next order.
+"""
 
 from __future__ import annotations
 
@@ -12,7 +21,17 @@ from . import risk
 from .broker import Broker, BrokerError, OrderRejected
 from .config import Settings
 from .market_data import DataCheck, MarketData, check_bars
-from .models import ZERO, Action, Bar, Order, OrderStatus, OrderType, Side, Signal
+from .models import (
+    ZERO,
+    Action,
+    Bar,
+    Order,
+    OrderStatus,
+    OrderType,
+    Purpose,
+    Side,
+    Signal,
+)
 from .portfolio import Ledger
 from .reconciliation import ReconcileResult, reconcile
 from .scheduler import ET, Calendar, Clock, Phase, Session, SessionPlan, settlement_date
@@ -27,7 +46,8 @@ from .strategy import PositionView, evaluate
 
 log = logging.getLogger(__name__)
 
-MAX_STORAGE_FAILURES = 3  # consecutive steps without a database before stopping
+MAX_STORAGE_OUTAGE = timedelta(minutes=10)  # stop the session after this long
+EXIT_RETRY_DELAY = timedelta(seconds=60)  # after the broker refuses a sale
 
 
 class TradingEngine:
@@ -42,6 +62,7 @@ class TradingEngine:
         storage: Storage,
         strategy_id: str,
         run_id: str,
+        max_gap: timedelta | None = None,
     ) -> None:
         self.settings = settings
         self.plan = SessionPlan.build(session, settings.risk.no_entry_last_minutes)
@@ -55,9 +76,16 @@ class TradingEngine:
         self.marks: dict[str, Decimal] = {}
         self.calendar = calendar
         self.ledger = self._new_ledger()
-        self._storage_failures = 0
+        self.accepting_entries = True
+        self._max_gap = max_gap or 2 * self.interval
+        self._flatten_at = session.close - timedelta(
+            minutes=settings.risk.flatten_minutes_before_close
+        )
+        self._exits: dict[str, str] = {}  # symbol -> why it must be sold
+        self._broker_positions: dict[str, Decimal] = {}
+        self._outage_since: datetime | None = None
         self._active_alerts: set[tuple[str, str | None]] = set()
-        self._last_step: datetime | None = None
+        self._last_pass: datetime | None = None
         self.daily: DailyRecord
 
     # --- lifecycle ---------------------------------------------------------
@@ -102,83 +130,129 @@ class TradingEngine:
         self.ledger = ledger
 
     def step(self) -> None:
-        """Run once per completed bar.
+        """Full pass, run once per completed bar."""
+        self._guarded_pass(full=True)
 
-        Without the database nothing can be recorded, so no order is sent. The
-        step is abandoned and the next one starts from freshly loaded state.
+    def tick(self) -> None:
+        """Quick pass between bars: orders, stops and exits only."""
+        self._guarded_pass(full=False)
+
+    def _guarded_pass(self, full: bool) -> None:
+        """Without the database nothing can be recorded, so no order is sent.
+
+        The pass is abandoned and the next one starts from freshly loaded state.
+        Stops already held by the broker keep working meanwhile.
         """
         now = self.clock.now()
         try:
             self.storage.ensure_connected()
-            if self._storage_failures:
+            if self._outage_since:
                 # A commit may have succeeded although its reply was lost.
                 self._rebuild_ledger()
-            self._step(now)
+            self._pass(now, full)
         except StorageUnavailable as exc:
-            self._storage_failures += 1
-            self._say(now, f"DATABASE UNAVAILABLE, no orders sent and client-side exits are NOT "
+            self._outage_since = self._outage_since or now
+            self._say(now, f"DATABASE UNAVAILABLE, no orders sent and trailing exits are NOT "
                       f"running: {exc}", logging.ERROR)
-            if self._storage_failures >= MAX_STORAGE_FAILURES:
+            if now - self._outage_since >= MAX_STORAGE_OUTAGE:
                 raise
             return
-        if self._storage_failures:
+        if self._outage_since:
             self._event(now, "DATABASE_OUTAGE", "CRITICAL", None,
-                        f"recovered after {self._storage_failures} abandoned step(s)")
-            self._storage_failures = 0
+                        f"recovered; it began at {self._outage_since.isoformat()}")
+            self._outage_since = None
 
-    def _step(self, now: datetime) -> None:
+    def _pass(self, now: datetime, full: bool) -> None:
         phase = self.plan.phase_at(now)
-        if self._last_step and now - self._last_step > 2 * self.interval:
+        if self._last_pass and now - self._last_pass > self._max_gap:
             self._event(now, "LOOP_GAP", "WARNING", None,
-                        f"no activity for {now - self._last_step}; missed signals are not replayed")
-        self._last_step = now
+                        f"no activity for {now - self._last_pass}; missed signals are not replayed")
+        self._last_pass = now
 
         recon = self._reconcile(now)
         if phase in (Phase.BEFORE_STARTUP, Phase.RESEARCH, Phase.FINISHED):
             return
+        in_session = phase in (Phase.TRADING, Phase.EXIT_ONLY)
 
-        symbols = list(dict.fromkeys([*self.settings.watchlist, *self.ledger.positions]))
-        bars, checks = self._load(symbols, now)
-        self._update_positions(bars, checks)
-        priced = all(checks[s].exit_problem is None for s in self.ledger.positions)
-        self._update_daily(now, priced)
+        bars: dict[str, list[Bar]] = {}
+        checks: dict[str, DataCheck] = {}
+        priced = True
+        if full:
+            symbols = list(dict.fromkeys([*self.settings.watchlist, *self.ledger.positions]))
+            bars, checks = self._load(symbols, now)
+            self._update_positions(bars, checks)
+            priced = all(checks[s].exit_problem is None for s in self.ledger.positions)
+            self._update_daily(now, priced)
+            if in_session:
+                self._find_exit_signals(now, bars, checks)
 
         killed = self.settings.storage.kill_switch_path.exists()
         self._alert(now, "KILL_SWITCH", "CRITICAL", None,
                     "entries blocked; protective exits stay active" if killed else None)
-        if phase in (Phase.TRADING, Phase.EXIT_ONLY):
-            self._cancel_entries(now, everything=killed or self.daily.loss_locked)
-            self._handle_exits(now, bars, checks, recon)
-            self._handle_entries(now, phase, bars, checks, recon, killed, priced)
+        if in_session and recon.connected and self._market_open(now):
+            blocked = killed or self.daily.loss_locked or not self.accepting_entries
+            self._cancel_entries(now, everything=blocked)
+            if self.settings.risk.flatten_minutes_before_close and now >= self._flatten_at:
+                for symbol in self.ledger.positions:
+                    self._exits.setdefault(symbol, "end of day: stops cannot protect overnight")
+            for symbol in list(self.ledger.positions):
+                self._manage_position(now, symbol)
+            if full:
+                self._handle_entries(now, phase, bars, checks, recon, killed, priced)
+        if in_session:
+            self._check_protection(now)
 
-        with self.storage.transaction():
-            for symbol, position in self.ledger.positions.items():
-                if symbol in self.marks:
-                    self.storage.save_snapshot(self.run_id, position, self.marks[symbol], now)
+        if full:
+            with self.storage.transaction():
+                for symbol, position in self.ledger.positions.items():
+                    if symbol in self.marks:
+                        self.storage.save_snapshot(self.run_id, position, self.marks[symbol], now)
+
+    def is_settled(self) -> bool:
+        """No entry is still working and every position has its stop."""
+        return not any(o.side is Side.BUY for o in self.storage.working_orders()) and not (
+            self.unprotected()
+        )
 
     def shutdown(self, status: str) -> None:
-        """Never liquidates. Leaves positions open and reports them.
-
-        Working entries are cancelled because nothing would guard their fills.
-        """
+        """Never sells. Cancels working entries, keeps stops, reports positions."""
         now = self.clock.now()
+        self.accepting_entries = False
         self.storage.ensure_connected()
         self._cancel_entries(now, everything=True)
         self._reconcile(now)
+        unprotected = self.unprotected()
         for symbol, position in self.ledger.positions.items():
-            if symbol not in self.broker.protected_symbols():
+            if symbol in unprotected:
                 self._event(now, "OPEN_UNPROTECTED", "CRITICAL", symbol,
                             f"{position.qty} shares remain open with no broker-held protection")
+            else:
+                self._event(now, "OPEN_WITH_STOP", "WARNING", symbol,
+                            f"{position.qty} shares remain open. The broker holds a stop only until "
+                            "today's close; the trailing stop and end-of-day sale are NOT running")
         self.storage.finish_run(self.run_id, status, now)
         self._say(now, f"stopped: {status}")
 
     # --- state updates -----------------------------------------------------
     def _reconcile(self, now: datetime) -> ReconcileResult:
         result = reconcile(self.broker, self.storage, self.ledger, self.order_prefix, now)
+        if result.connected:
+            self._broker_positions = result.broker_positions
         for fill in result.new_fills:
             self._say(now, f"FILL  {fill.side} {fill.qty} {fill.symbol} @ {fill.price}")
         self._alert(now, "RECONCILIATION", "CRITICAL", None, "; ".join(result.issues) or None)
         return result
+
+    def _market_open(self, now: datetime) -> bool:
+        """Ask the broker too: the calendar cannot know about a sudden closure."""
+        try:
+            is_open = self.broker.market_open()
+        except BrokerError as exc:
+            self._alert(now, "MARKET_CLOSED", "CRITICAL", None, f"clock unavailable: {exc}")
+            return False
+        self._alert(now, "MARKET_CLOSED", "CRITICAL", None,
+                    None if is_open else "the broker says the market is closed; no orders sent")
+        return is_open
 
     def _load(
         self, symbols: list[str], now: datetime
@@ -194,7 +268,7 @@ class TradingEngine:
             held = symbol in self.ledger.positions
             problem = check.exit_problem or check.entry_problem
             if problem and check.exit_problem and held:
-                problem += " (client-side exits CANNOT be evaluated)"
+                problem += " (the trailing stop CANNOT be evaluated)"
             self._alert(now, "BAD_DATA", "CRITICAL" if held else "WARNING", symbol, problem)
             if self.settings.storage.store_market_bars and not check.exit_problem:
                 self.storage.save_bars(self.run_id, bars[symbol])
@@ -232,62 +306,122 @@ class TradingEngine:
                             f"strategy P&L ${equity - self.daily.baseline_equity:.2f}; "
                             "new entries blocked for the rest of the session")
 
-    # --- orders ------------------------------------------------------------
-    def _working(self, side: Side | None = None, symbol: str | None = None) -> list[Order]:
-        return [
-            o for o in self.storage.orders()
-            if not o.status.is_terminal
-            and (side is None or o.side is side)
-            and (symbol is None or o.symbol == symbol)
-        ]
-
-    def _cancel_entries(
-        self, now: datetime, everything: bool = False, symbol: str | None = None
-    ) -> None:
-        """Cancel working BUY orders only. Exits are never cancelled here."""
+    # --- entries: cancelling ---------------------------------------------------
+    def _cancel_entries(self, now: datetime, everything: bool) -> None:
+        """Cancel working BUY orders, or only those past their time limit."""
         ttl = timedelta(minutes=self.settings.risk.entry_order_ttl_minutes)
-        for order in self._working(Side.BUY, symbol):
-            if not everything and now - order.created_at < ttl:
-                continue
-            if order.status not in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED):
-                continue  # ambiguous: reconciliation must resolve it first
-            try:
-                self.broker.cancel_order(order.client_order_id)
-                self._say(now, f"CANCEL requested for entry {order.symbol}")
-            except BrokerError as exc:
-                self._event(now, "CANCEL_FAILED", "CRITICAL", order.symbol, str(exc))
+        for order in self.storage.working_orders():
+            if order.side is Side.BUY and (everything or now - order.created_at >= ttl):
+                self._cancel(now, order)
 
-    def _handle_exits(
-        self, now: datetime, bars: dict[str, list[Bar]], checks: dict[str, DataCheck],
-        recon: ReconcileResult,
+    def _cancel(self, now: datetime, order: Order) -> None:
+        if order.is_ambiguous:
+            return  # reconciliation must resolve it first
+        try:
+            self.broker.cancel_order(order.client_order_id)
+            self._say(now, f"CANCEL requested: {order.purpose} {order.symbol}")
+        except BrokerError as exc:
+            self._event(now, "CANCEL_FAILED", "CRITICAL", order.symbol, str(exc))
+
+    # --- open positions ------------------------------------------------------
+    def _find_exit_signals(
+        self, now: datetime, bars: dict[str, list[Bar]], checks: dict[str, DataCheck]
     ) -> None:
-        for symbol in list(self.ledger.positions):
+        for symbol, position in self.ledger.positions.items():
             if checks[symbol].exit_problem:
                 continue
-            position = self.ledger.positions[symbol]
             view = PositionView(position.avg_price, position.peak_price)
             signal = evaluate(bars[symbol], self.settings.strategy, view)
-            if signal.action is not Action.EXIT_CANDIDATE:
-                continue
-            self.storage.save_signal(self.run_id, signal, now)
-            if self._working(Side.BUY, symbol):
-                # Finish the entry first; its last fills may change the size.
-                self._cancel_entries(now, everything=True, symbol=symbol)
-                recon = self._reconcile(now)
-                position = self.ledger.positions[symbol]
-            # Never sell more than the broker says is there: that would be a short.
-            qty = min(position.qty, recon.broker_positions.get(symbol, ZERO))
-            refused = risk.check_exit(
-                market_open=True,
-                broker_connected=recon.connected,
-                working_orders=bool(self._working(symbol=symbol)),
-                sellable_qty=qty,
-            )
-            if refused:
-                self._event(now, "EXIT_DELAYED", "CRITICAL", symbol, "; ".join(refused))
-                continue
-            self._submit(now, signal, Side.SELL, qty, None)
+            if signal.action is Action.EXIT_CANDIDATE:
+                self.storage.save_signal(self.run_id, signal, now)
+                self._exits.setdefault(symbol, signal.reason)
 
+    def _manage_position(self, now: datetime, symbol: str) -> None:
+        """Take one safe action towards 'covered by a stop' or 'sold'."""
+        working = [o for o in self.storage.working_orders() if o.symbol == symbol]
+        if any(o.is_ambiguous or o.purpose is Purpose.EXIT for o in working):
+            return  # wait for the answer, or for the sale to finish
+
+        history = self.storage.symbol_orders(symbol)
+        last_buy = max(i for i, o in enumerate(history) if o.side is Side.BUY)
+        sells = history[last_buy + 1 :]
+        stops = [o for o in sells if o.purpose is Purpose.STOP]
+        sales = [o for o in sells if o.purpose is Purpose.EXIT]
+        stop_refused = bool(stops) and stops[-1].status is OrderStatus.REJECTED
+        if stop_refused:
+            self._exits.setdefault(symbol, "the broker refused a protective stop")
+        sale_refused = (
+            bool(sales)
+            and sales[-1].status is OrderStatus.REJECTED
+            and now - sales[-1].created_at < EXIT_RETRY_DELAY
+        )
+        if sale_refused and stop_refused:
+            return  # neither works; retry the sale after the delay
+        selling = symbol in self._exits and not sale_refused  # otherwise put the stop back
+
+        entry_working = any(o.side is Side.BUY for o in working)
+        if not selling and not entry_working and self._covered(symbol, working):
+            return
+        if working:
+            # An unfinished entry goes too: its size is still changing, and a
+            # broker may refuse opposite orders in the same symbol.
+            for order in working:
+                self._cancel(now, order)
+            recon = self._reconcile(now)
+            still_working = any(o.symbol == symbol for o in self.storage.working_orders())
+            if not recon.connected or still_working or symbol not in self.ledger.positions:
+                return  # not confirmed yet, or the stop filled first
+
+        position = self.ledger.positions[symbol]
+        qty = self._sellable(symbol)
+        if qty <= 0:
+            self._event(now, "EXIT_DELAYED", "CRITICAL", symbol, "broker reports no shares to sell")
+            return
+        if selling:
+            self._submit(now, symbol, Purpose.EXIT, OrderType.MARKET, qty, self._exits[symbol])
+        else:
+            if stops:
+                self._event(now, "STOP_REPLACED", "WARNING", symbol,
+                            f"the previous stop ended as {stops[-1].status}")
+            level = risk.protective_stop_price(
+                position.avg_price, self.settings.strategy.stop_loss_pct
+            )
+            status = self._submit(
+                now, symbol, Purpose.STOP, OrderType.STOP, qty,
+                f"protective stop {level} for entry {position.avg_price:.4f}", stop=level,
+            )
+            if status is OrderStatus.REJECTED:
+                self._manage_position(now, symbol)  # sees the refusal and sells right away
+
+    def _sellable(self, symbol: str) -> Decimal:
+        """Never more than the broker says is there: that would be a short."""
+        return min(self.ledger.positions[symbol].qty, self._broker_positions.get(symbol, ZERO))
+
+    def _covered(self, symbol: str, working: list[Order]) -> bool:
+        stopped = sum(
+            (o.remaining_qty for o in working
+             if o.symbol == symbol and o.purpose is Purpose.STOP and not o.is_ambiguous),
+            ZERO,
+        )
+        return stopped > 0 and stopped == self._sellable(symbol)
+
+    def unprotected(self) -> list[str]:
+        """Held symbols without a stop. Day stops protect nothing after the close."""
+        if self.clock.now() >= self.plan.session.close:
+            return list(self.ledger.positions)
+        working = self.storage.working_orders()
+        return [s for s in self.ledger.positions if not self._covered(s, working)]
+
+    def _check_protection(self, now: datetime) -> None:
+        exposed = set(self.unprotected())
+        selling = {o.symbol for o in self.storage.working_orders() if o.purpose is Purpose.EXIT}
+        for symbol in {*self.settings.watchlist, *self.ledger.positions}:
+            missing = symbol in exposed and symbol not in selling
+            self._alert(now, "UNPROTECTED", "CRITICAL", symbol,
+                        "position has no working stop right now" if missing else None)
+        self._exits = {s: why for s, why in self._exits.items() if s in self.ledger.positions}
+
+    # --- entries: placing ------------------------------------------------------
     def _handle_entries(
         self, now: datetime, phase: Phase, bars: dict[str, list[Bar]],
         checks: dict[str, DataCheck], recon: ReconcileResult, killed: bool, priced: bool,
@@ -302,14 +436,10 @@ class TradingEngine:
             self.storage.save_signal(self.run_id, signal, now)
 
             # Re-read for every symbol: an earlier entry this step uses budget.
-            orders = self.storage.orders()
-            working = [o for o in orders if not o.status.is_terminal]
+            working = self.storage.working_orders()
+            session = self.storage.session_orders(today)
             buys = [o for o in working if o.side is Side.BUY]
-            ambiguous = [
-                f"order {o.client_order_id} is unresolved"
-                for o in working if o.status in (OrderStatus.UNKNOWN, OrderStatus.PENDING_SUBMIT)
-            ]
-            protected = self.broker.protected_symbols()
+            order_id = self._order_id(f"{symbol}|{Purpose.ENTRY}|{signal.bar_end}")
             ctx = risk.EntryContext(
                 phase=phase,
                 price=signal.price,
@@ -317,74 +447,103 @@ class TradingEngine:
                 loss_locked=self.daily.loss_locked,
                 data_problem=checks[symbol].entry_problem,
                 unpriced_positions=not priced,
-                blocking_issues=tuple(dict.fromkeys([*recon.issues, *ambiguous])),
-                unprotected_overnight=tuple(
-                    s for s, p in self.ledger.positions.items()
-                    if p.opened_at.astimezone(ET).date() < today and s not in protected
+                blocking_issues=tuple(dict.fromkeys(
+                    [*recon.issues,
+                     *(f"order {o.client_order_id} is unresolved" for o in working
+                       if o.is_ambiguous)]
+                )),
+                unprotected=tuple(self.unprotected()),
+                stop_refused_today=any(
+                    o.purpose is Purpose.STOP and o.status is OrderStatus.REJECTED for o in session
                 ),
                 already_exposed=any(o.symbol == symbol for o in working),
-                duplicate_signal=self.storage.get_order(self._order_id(signal, Side.BUY))
-                is not None,
+                duplicate_signal=self.storage.get_order(order_id) is not None,
                 open_exposures=len(self.ledger.positions.keys() | {o.symbol for o in buys}),
                 # Everything except a definite "never placed" counts.
                 entries_today=sum(
-                    o.side is Side.BUY and o.session_date == today
+                    o.side is Side.BUY
                     and o.status not in (OrderStatus.REJECTED, OrderStatus.NOT_FOUND)
-                    for o in orders
+                    for o in session
                 ),
                 settled_cash=self.ledger.settled_cash(today),
                 reserved_cash=sum((o.remaining_qty * (o.limit_price or ZERO) for o in buys), ZERO),
             )
             decision = risk.check_entry(ctx, self.settings.risk)
-            if decision.approved and not (
-                self.broker.is_simulation or self.broker.can_protect(symbol, decision.qty)
-            ):
-                decision = risk.EntryDecision(("broker cannot protect this quantity",))
+            if decision.approved:
+                try:
+                    problem = self.broker.entry_problem(symbol)
+                except BrokerError as exc:
+                    problem = f"could not check the asset: {exc}"
+                if problem:
+                    decision = risk.EntryDecision((problem,))
             if not decision.approved:
                 self._event(now, "ENTRY_REFUSED", "WARNING", symbol, "; ".join(decision.reasons))
                 continue
-            self._submit(now, signal, Side.BUY, decision.qty, decision.limit_price)
+            self._submit(now, symbol, Purpose.ENTRY, OrderType.LIMIT, decision.qty, signal.reason,
+                         limit=decision.limit_price, order_id=order_id)
 
-    def _order_id(self, signal: Signal, side: Side) -> str:
-        """Same symbol, side and bar always give the same ID, even after a restart."""
-        return self.order_prefix + _digest(f"{signal.symbol}|{side}|{signal.bar_end}", 24)
+    # --- submitting ------------------------------------------------------------
+    def _order_id(self, key: str) -> str:
+        """The same key always gives the same ID, even after a restart."""
+        return self.order_prefix + _digest(key, 24)
 
     def _submit(
-        self, now: datetime, signal: Signal, side: Side, qty: Decimal, limit: Decimal | None
-    ) -> None:
+        self,
+        now: datetime,
+        symbol: str,
+        purpose: Purpose,
+        order_type: OrderType,
+        qty: Decimal,
+        reason: str,
+        limit: Decimal | None = None,
+        stop: Decimal | None = None,
+        order_id: str | None = None,
+    ) -> OrderStatus | None:
+        """Save, then send. Returns the resulting status, or None for a duplicate."""
+        if order_id is None:
+            # Numbered by saved orders, so a retry is new but a replay is not.
+            number = len(self.storage.symbol_orders(symbol))
+            order_id = self._order_id(f"{symbol}|{purpose}|{number}")
+        side = Side.BUY if purpose is Purpose.ENTRY else Side.SELL
         order = Order(
-            client_order_id=self._order_id(signal, side),
-            symbol=signal.symbol,
+            client_order_id=order_id,
+            symbol=symbol,
             side=side,
-            order_type=OrderType.LIMIT if limit is not None else OrderType.MARKET,
+            order_type=order_type,
             qty=qty,
             limit_price=limit,
+            stop_price=stop,
             session_date=self.plan.session.date,
             created_at=now,
-            reason=signal.reason,
+            reason=reason,
+            purpose=purpose,
         )
         try:
             self.storage.insert_order(self.run_id, order)  # saved BEFORE submission
         except DuplicateOrderError:
-            self._event(now, "DUPLICATE_ORDER", "WARNING", signal.symbol,
-                        "an order for this bar already exists; not resubmitted")
-            return
+            self._event(now, "DUPLICATE_ORDER", "WARNING", symbol,
+                        "this order was already recorded; not resubmitted")
+            return None
         try:
             accepted = self.broker.submit_order(order)
         except OrderRejected as exc:
             self.storage.update_order(replace(order, status=OrderStatus.REJECTED), now)
-            self._event(now, "ORDER_REJECTED", "WARNING", signal.symbol, str(exc))
+            severity = "WARNING" if purpose is Purpose.ENTRY else "CRITICAL"
+            self._event(now, "ORDER_REJECTED", severity, symbol, f"{purpose}: {exc}")
+            return OrderStatus.REJECTED
         except BrokerError as exc:
             self.storage.update_order(replace(order, status=OrderStatus.UNKNOWN), now)
-            self._event(now, "ORDER_AMBIGUOUS", "CRITICAL", signal.symbol,
-                        f"{exc}; will reconcile, not retry")
-        else:
-            self.storage.update_order(
-                replace(order, status=accepted.status, broker_order_id=accepted.broker_order_id),
-                now,
-            )
-            price = f"limit {limit}" if limit is not None else "market"
-            self._say(now, f"ORDER {side} {qty} {signal.symbol} {price} ({signal.reason})")
+            self._event(now, "ORDER_AMBIGUOUS", "CRITICAL", symbol,
+                        f"{purpose}: {exc}; will reconcile, not retry")
+            return OrderStatus.UNKNOWN
+        # Fills are recorded only by reconciliation, so the status starts here.
+        self.storage.update_order(
+            replace(order, status=OrderStatus.ACCEPTED, broker_order_id=accepted.broker_order_id),
+            now,
+        )
+        price = f"limit {limit}" if limit is not None else f"stop {stop}" if stop else "market"
+        self._say(now, f"ORDER {side} {qty} {symbol} {price} ({reason})")
+        return OrderStatus.ACCEPTED
 
     # --- logging -----------------------------------------------------------
     def _alert(

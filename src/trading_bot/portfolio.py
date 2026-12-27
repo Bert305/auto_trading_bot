@@ -63,9 +63,10 @@ class Ledger:
             if not position or fill.qty > position.qty:
                 raise LedgerError(f"fill {fill.fill_id} sells more {fill.symbol} than is held")
             trade_date = fill.filled_at.astimezone(ET).date()
+            settles = self._settles_on(trade_date)  # may fail, so before any change
             cost = position.cost * fill.qty / position.qty
             self.cash += amount
-            self._sales.append((self._settles_on(trade_date), amount))
+            self._sales.append((settles, amount))
             self.realized_by_date[trade_date] = (
                 self.realized_by_date.get(trade_date, ZERO) + amount - cost
             )

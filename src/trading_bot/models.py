@@ -24,6 +24,19 @@ class Side(StrEnum):
 class OrderType(StrEnum):
     LIMIT = "LIMIT"
     MARKET = "MARKET"
+    STOP = "STOP"
+    STOP_LIMIT = "STOP_LIMIT"
+
+
+class TimeInForce(StrEnum):
+    DAY = "DAY"  # the only one Alpaca documents for fractional shares
+    GTC = "GTC"
+
+
+class Purpose(StrEnum):
+    ENTRY = "ENTRY"
+    STOP = "STOP"  # protective stop held by the broker
+    EXIT = "EXIT"  # sale decided by this program
 
 
 class OrderStatus(StrEnum):
@@ -87,6 +100,9 @@ class Order:
     session_date: date
     created_at: datetime
     reason: str
+    purpose: Purpose
+    stop_price: Decimal | None = None
+    time_in_force: TimeInForce = TimeInForce.DAY
     status: OrderStatus = OrderStatus.PENDING_SUBMIT
     broker_order_id: str | None = None
     filled_qty: Decimal = ZERO
@@ -94,6 +110,11 @@ class Order:
     @property
     def remaining_qty(self) -> Decimal:
         return self.qty - self.filled_qty
+
+    @property
+    def is_ambiguous(self) -> bool:
+        """Sent, or about to be, without a confirmed answer from the broker."""
+        return self.status in (OrderStatus.PENDING_SUBMIT, OrderStatus.UNKNOWN)
 
 
 @dataclass(frozen=True)

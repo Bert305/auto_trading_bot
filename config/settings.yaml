@@ -1,14 +1,14 @@
 # Experimental test values only. NOT financial recommendations.
 # Percentages are fractions: "0.05" means 5%. Quote decimals to keep them exact.
 
-mode: dry_run            # the only mode implemented in Phase 1; there is no live mode
+mode: dry_run            # or paper (Alpaca paper account); there is no live mode
 
 broker:
   # Validated at startup. Any other endpoint is refused.
   endpoint: https://paper-api.alpaca.markets
   mock_slippage_bps: "2"     # mock fills are this much worse than the bar open
 
-# Fictional symbols used by the offline simulator. Choose real ones in Phase 2.
+# Fictional symbols used only by the offline simulator.
 watchlist: [DEMO1, DEMO2, DEMO3]
 
 strategy:
@@ -34,6 +34,7 @@ risk:
   entry_limit_buffer_pct: "0.002"  # buy limit = last close + 0.2%
   entry_order_ttl_minutes: 10      # cancel unfilled entries after this
   min_order_notional: "1"
+  flatten_minutes_before_close: 10 # sell everything this early; 0 holds overnight
   settlement_days: 1         # T+1: sale proceeds are not reusable until then
 
 storage:
@@ -41,3 +42,8 @@ storage:
   sqlite_path: data/trading_bot.db   # used only by the sqlite backend
   store_market_bars: false
   kill_switch_path: data/KILL_SWITCH
+
+paper:
+  watchlist: []              # your choice of real symbols, for example [ABC, XYZ]
+  poll_seconds: 5            # how often orders and stops are checked
+  bar_delay_seconds: 10      # wait after each bar closes for its data to arrive

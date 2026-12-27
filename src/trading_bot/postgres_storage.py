@@ -116,6 +116,15 @@ class PostgresStorage(SqlStorage):
                 f"tables missing or without row level security: {', '.join(sorted(missing))}. "
                 "Run migrations/postgres/001_initial.sql in the Supabase SQL Editor"
             )
+        # Every later migration adds at least one thing that can be checked here.
+        if not self._run(
+            "SELECT 1 AS ok FROM pg_attribute WHERE attrelid = 'public.orders'::regclass"
+            " AND attname = 'purpose' AND NOT attisdropped"
+        ).fetchone():
+            raise StorageError(
+                "the database is out of date. "
+                "Run migrations/postgres/002_protective_orders.sql in the Supabase SQL Editor"
+            )
 
     def _run(self, sql: str, values: Sequence[Any] = ()) -> psycopg.Cursor[dict[str, Any]]:
         with _translate_errors():

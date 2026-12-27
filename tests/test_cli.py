@@ -1,5 +1,6 @@
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 import yaml
@@ -31,11 +32,11 @@ def test_simulation_is_deterministic_across_runs(config, capsys):
     assert "DAILY_LOSS_LOCK" in first and "ENTRY_REFUSED DEMO3" in first
 
 
-def test_overnight_on_an_early_close_day(config, capsys):
-    args = [*config, "simulate", "--scenario", "overnight", "--date", "2026-11-27"]
+def test_end_of_day_sale_on_an_early_close_day(config, capsys):
+    args = [*config, "simulate", "--scenario", "end-of-day", "--date", "2026-11-27"]
     assert cli.main(args) == 0
     text = report(capsys)
-    assert "13:00 CRITICAL OPEN_UNPROTECTED DEMO1" in text
+    assert "12:50 SELL" in text and "Open positions:\n  none" in text
 
 
 def test_holiday_exits_cleanly(config, capsys):
@@ -76,6 +77,21 @@ def test_unreachable_database_fails_cleanly_without_leaking(config, capsys, monk
     assert cli.main([*config, "--storage", "supabase", "db-check"]) == 3
     output = capsys.readouterr()
     assert "cannot connect" in output.err and "hunter2" not in output.err + output.out
+
+
+def test_paper_mode_needs_config_flag_and_keys(config, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "load_dotenv", lambda path: None)
+    monkeypatch.delenv("ALPACA_API_KEY", raising=False)
+    assert cli.main([*config, "paper", "--allow-paper-orders"]) == 2
+    assert "mode: paper" in capsys.readouterr().err
+    path = Path(config[1])
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw["mode"], raw["paper"]["watchlist"] = "paper", ["X"]
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    assert cli.main([*config, "paper"]) == 2
+    assert "--allow-paper-orders" in capsys.readouterr().err
+    assert cli.main([*config, "paper", "--allow-paper-orders"]) == 2
+    assert "ALPACA_API_KEY" in capsys.readouterr().err
 
 
 @pytest.mark.postgres

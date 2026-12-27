@@ -10,10 +10,11 @@ from .scheduler import ET
 def session_report(engine: TradingEngine) -> str:
     today = engine.plan.session.date
     ledger, daily = engine.ledger, engine.daily
-    protected = engine.broker.protected_symbols()
+    unprotected = engine.unprotected()
+    kind = "ALPACA PAPER" if engine.settings.mode == "paper" else "dry run, simulated fills"
     lines = [
         "",
-        f"=== Session report {today} (dry run, simulated fills) ===",
+        f"=== Session report {today} ({kind}) ===",
         f"Baseline equity : ${daily.baseline_equity:.2f}",
         f"Ending equity   : ${daily.ending_equity:.2f}",
         f"Day P&L         : ${daily.ending_equity - daily.baseline_equity:.2f}"
@@ -27,7 +28,7 @@ def session_report(engine: TradingEngine) -> str:
     orders = [o for o in engine.storage.orders() if o.session_date == today]
     for o in orders:
         when = o.created_at.astimezone(ET).strftime("%H:%M")
-        lines.append(f"  {when} {o.side:<4} {o.qty} {o.symbol} {o.status} (filled {o.filled_qty})")
+        lines.append(f"  {when} {o.side:<4} {o.qty} {o.symbol} {o.order_type} {o.status} (filled {o.filled_qty})")
         lines.append(f"        why: {o.reason}")
     if not orders:
         lines.append("  none")
@@ -37,13 +38,13 @@ def session_report(engine: TradingEngine) -> str:
 
     lines += ["", "Open positions:"]
     for symbol, p in ledger.positions.items():
-        guard = "broker-protected" if symbol in protected else "NO BROKER-HELD PROTECTION"
+        guard = "NO WORKING STOP" if symbol in unprotected else "broker-held stop"
         lines.append(f"  {symbol}: {p.qty} @ avg {p.avg_price:.4f}, peak {p.peak_price} - {guard}")
     if not ledger.positions:
         lines.append("  none")
-    elif any(s not in protected for s in ledger.positions):
-        lines.append("  An overnight gap can move past any stop level. New entries stay blocked")
-        lines.append("  next session until these positions are closed or protected.")
+    elif unprotected:
+        lines.append("  An overnight gap can move past any stop level. The bot places")
+        lines.append("  a new stop at the next open, and buys nothing until then.")
 
     lines += ["", "Risk events:"]
     events = engine.storage.events(engine.run_id)

@@ -12,6 +12,7 @@ from .models import Bar
 from .scheduler import ET, Session
 
 CENT = Decimal("0.01")
+GAP = Decimal("0.05")  # scripted moves above 5% in one bar open at the new price
 
 
 class MarketData(Protocol):
@@ -98,8 +99,8 @@ SCENARIOS: dict[str, list[Path]] = {
     ],
     # Nothing moves enough to trade.
     "flat": [[(0, "100")]],
-    # Buys and never exits, so the position is still open at the close.
-    "overnight": [[(0, "100"), (5, "94"), (8, "97"), (16, "98")], [(0, "50")]],
+    # Buys and never reaches a stop, so the end-of-day rule has to sell.
+    "end-of-day": [[(0, "100"), (5, "94"), (8, "97"), (16, "98")], [(0, "50")]],
 }
 
 
@@ -127,12 +128,13 @@ def build_scenario(
 def make_bars(
     symbol: str, start: datetime, closes: Sequence[Decimal], interval: timedelta
 ) -> list[Bar]:
-    """Build consistent bars from closes; each bar opens at the prior close."""
+    """Build consistent bars from closes. Each opens at the prior close, or after a gap."""
     bars = []
     previous = closes[0] if closes else Decimal(0)
     for i, raw in enumerate(closes):
         close = raw.quantize(CENT)
-        open_ = previous.quantize(CENT)
+        gapped = abs(close - previous) > previous * GAP
+        open_ = close if gapped else previous.quantize(CENT)
         bars.append(
             Bar(symbol, start + i * interval, interval, open_, max(open_, close),
                 min(open_, close), close, 10_000)

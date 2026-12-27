@@ -17,10 +17,21 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .config import PROJECT_ROOT
-from .models import Bar, Fill, Order, OrderStatus, OrderType, Side, Signal
+from .models import (
+    Bar,
+    Fill,
+    Order,
+    OrderStatus,
+    OrderType,
+    Purpose,
+    Side,
+    Signal,
+    TimeInForce,
+)
 from .portfolio import Position
 
 MIGRATIONS = PROJECT_ROOT / "migrations" / "sqlite"
+_WORKING = ", ".join(f"'{s}'" for s in OrderStatus if not s.is_terminal)
 
 
 class StorageError(RuntimeError):
@@ -73,6 +84,9 @@ class Storage(Protocol):
     def update_order(self, order: Order, now: datetime) -> None: ...
     def get_order(self, client_order_id: str) -> Order | None: ...
     def orders(self) -> list[Order]: ...
+    def working_orders(self) -> list[Order]: ...
+    def symbol_orders(self, symbol: str) -> list[Order]: ...
+    def session_orders(self, day: date) -> list[Order]: ...
     def save_fill(self, fill: Fill) -> bool: ...
     def fills(self) -> list[Fill]: ...
     def save_snapshot(self, run_id: str, p: Position, mark: Decimal, now: datetime) -> None: ...
@@ -142,13 +156,14 @@ class SqlStorage(ABC):
         inserted = self._run(
             "INSERT INTO orders (client_order_id, broker_order_id, strategy_id, run_id,"
             " session_date, symbol, side, order_type, qty, limit_price, filled_qty, status,"
-            " reason, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " reason, created_at, updated_at, stop_price, time_in_force, purpose)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT (client_order_id) DO NOTHING",
             (order.client_order_id, order.broker_order_id, self.strategy_id, run_id,
              order.session_date, order.symbol, order.side, order.order_type, order.qty,
              order.limit_price, order.filled_qty, order.status, order.reason,
-             order.created_at, order.created_at),
+             order.created_at, order.created_at, order.stop_price, order.time_in_force,
+             order.purpose),
         )
         if inserted.rowcount != 1:
             raise DuplicateOrderError(order.client_order_id)
@@ -167,10 +182,23 @@ class SqlStorage(ABC):
         return _order(row) if row else None
 
     def orders(self) -> list[Order]:
+        return self._orders("")
+
+    def working_orders(self) -> list[Order]:
+        return self._orders(f" AND status IN ({_WORKING})")
+
+    def symbol_orders(self, symbol: str) -> list[Order]:
+        return self._orders(" AND symbol = ?", symbol)
+
+    def session_orders(self, day: date) -> list[Order]:
+        return self._orders(" AND session_date = ?", day)
+
+    def _orders(self, condition: str, *values: Any) -> list[Order]:
+        """Oldest first."""
         rows = self._run(
-            "SELECT * FROM orders WHERE strategy_id = ?"
+            f"SELECT * FROM orders WHERE strategy_id = ?{condition}"
             f" ORDER BY created_at, {self._insertion_order}",
-            (self.strategy_id,),
+            (self.strategy_id, *values),
         )
         return [_order(row) for row in rows]
 
@@ -274,8 +302,9 @@ class SQLiteStorage(SqlStorage):
         # isolation_level=None: each statement commits unless inside transaction().
         self._db = sqlite3.connect(path, isolation_level=None)
         self._db.row_factory = sqlite3.Row
-        self._db.execute("PRAGMA foreign_keys = ON")
         self._migrate()
+        # After migrating: rebuilding a table that others reference needs this off.
+        self._db.execute("PRAGMA foreign_keys = ON")
 
     def _migrate(self) -> None:
         self._db.execute("CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY)")
@@ -358,6 +387,9 @@ def _order(r: Any) -> Order:
         session_date=_day(r["session_date"]),
         created_at=_time(r["created_at"]),
         reason=r["reason"],
+        purpose=Purpose(r["purpose"]),
+        stop_price=None if r["stop_price"] is None else _dec(r["stop_price"]),
+        time_in_force=TimeInForce(r["time_in_force"]),
         status=OrderStatus(r["status"]),
         broker_order_id=r["broker_order_id"],
         filled_qty=_dec(r["filled_qty"]),

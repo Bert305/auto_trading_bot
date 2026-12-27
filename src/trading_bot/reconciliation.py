@@ -55,19 +55,21 @@ def reconcile(
 def _sync_orders(
     broker: Broker, storage: Storage, ledger: Ledger, now: datetime, result: ReconcileResult
 ) -> None:
-    for order in storage.orders():
-        if order.status.is_terminal:
-            continue
+    for order in storage.working_orders():
         remote = broker.get_order(order.client_order_id)
         if remote is None:
-            never_confirmed = order.status in (OrderStatus.PENDING_SUBMIT, OrderStatus.UNKNOWN)
-            if never_confirmed and now - order.created_at >= NOT_FOUND_GRACE:
+            if order.is_ambiguous and now - order.created_at >= NOT_FOUND_GRACE:
                 storage.update_order(replace(order, status=OrderStatus.NOT_FOUND), now)
             else:
                 result.issues.append(f"order {order.client_order_id} is unresolved at the broker")
             continue
 
-        fills = broker.list_fills(order.client_order_id)
+        unchanged = (order.status, order.filled_qty, order.broker_order_id) == (
+            remote.status, remote.filled_qty, remote.broker_order_id
+        )
+        if unchanged:
+            continue  # its fills were saved in the same transaction as this state
+        fills = broker.list_fills(order.client_order_id) if remote.filled_qty else []
         complete = sum((f.qty for f in fills), ZERO) == remote.filled_qty
         # Fills and the order's new status are saved together. Otherwise a crash
         # could mark an order finished while one of its fills was missing.

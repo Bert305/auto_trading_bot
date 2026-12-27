@@ -2,7 +2,7 @@
 
 A local, **paper-only** trading research project built around a hypothetical $200 portfolio. It is an engineering exercise. Nothing here is investment advice or evidence of profitability.
 
-**Status: Phase 1, plus Supabase storage.** The trading engine runs on your computer against made-up prices and a mock broker, and saves its records to Supabase. There is no brokerage connection and no live-trading mode.
+**Status: Phase 2, awaiting its first paper session.** The engine runs on your computer and saves its records to Supabase. It can trade made-up prices with a mock broker, or real prices in an Alpaca **paper** account. There is no live-trading mode.
 
 ## Quick start
 
@@ -32,7 +32,7 @@ Use the editable install (`-e`): the program reads `config/` and `migrations/` f
 
 ## Supabase setup
 
-**1. Create the tables.** In the Supabase dashboard, open the SQL Editor, paste all of [`migrations/postgres/001_initial.sql`](migrations/postgres/001_initial.sql) and run it. It either finishes completely or changes nothing.
+**1. Create the tables.** In the Supabase dashboard, open the SQL Editor. Paste and run all of [`001_initial.sql`](migrations/postgres/001_initial.sql), then all of [`002_protective_orders.sql`](migrations/postgres/002_protective_orders.sql). Each either finishes completely or changes nothing.
 
 **2. Create a login for the bot.** Run this in the SQL Editor with a long random password of your own. Letters and digits only avoids escaping problems. Do not save the query, because it contains the password.
 
@@ -88,6 +88,7 @@ It takes longer than SQLite because each query crosses the internet.
 | `password authentication failed` | Wrong password, or the user is missing `.PROJECT_REF` |
 | `permission denied to set role` | The `grant` in step 2 was not run |
 | `tables missing` | Step 1 was not run in this project |
+| `the database is out of date` | Run `002_protective_orders.sql` |
 | `cannot connect` with a timeout | Project is paused, or you used the direct connection on a network without IPv6 |
 
 ## Commands
@@ -101,21 +102,22 @@ Run each as `python -m trading_bot <command>`.
 | `session` | Shows today's or the next exchange session in Eastern Time |
 | `simulate` | Runs a full session instantly, at any time of day |
 | `simulate --scenario flat` | A day with no trades |
-| `simulate --scenario overnight` | Ends with positions still open |
+| `simulate --scenario end-of-day` | A position that is sold 10 minutes before the close |
 | `simulate --date 2026-11-27` | Any date in 2026-2027; this one closes early |
+| `paper --allow-paper-orders` | Trades today's session in your Alpaca paper account (see below) |
 | `kill-switch on` / `off` / `status` | Blocks new entries, including in simulations |
 
-The default `demo` scenario shows a trailing-stop exit, a crash that trips the $5 daily loss threshold, and a later entry being refused because of it.
+The default `demo` scenario shows a trailing-stop exit, a crash that fires a broker-held stop and trips the $5 daily loss threshold, and a later entry being refused because of it.
 
 ## How it works
 
 ```text
-market data -> validation -> strategy -> risk gate -> mock broker
+market data -> validation -> strategy -> risk gate -> broker (mock or Alpaca paper)
                                              ^             |
                          database <- ledger <- reconciliation
 ```
 
-The engine repeats these steps after every completed 5-minute bar.
+The engine runs a full pass after every completed 5-minute bar. In paper mode it also runs a quick pass every 5 seconds that only looks after orders and stops.
 
 | File (`src/trading_bot/`) | Job |
 |---|---|
@@ -125,34 +127,82 @@ The engine repeats these steps after every completed 5-minute bar.
 | `strategy.py` | Pure function from bars to BUY_CANDIDATE, HOLD or EXIT_CANDIDATE; its docstring defines a dip episode exactly |
 | `risk.py` | Decides whether an entry is allowed and how large it is |
 | `portfolio.py` | The $200 virtual ledger, built only from actual fills |
-| `broker.py` | Broker interface, mock broker, and the Alpaca stub |
+| `broker.py` | Broker interface and the mock broker |
+| `alpaca_broker.py` | Alpaca paper orders, calendar and market data, through `alpaca-py` |
+| `paper.py` | The real-time loop and its startup checks |
 | `reconciliation.py` | Makes local records match the broker; the only way fills are recorded |
 | `storage.py` | Storage interface, the queries both databases share, and SQLite |
 | `postgres_storage.py` | Supabase connection, transactions and security checks |
-| `engine.py` | Runs the steps in order |
+| `engine.py` | Runs the steps in order and keeps every position protected |
 | `reporting.py`, `main.py` | End-of-session report and command line |
 | `models.py` | Shared data types |
+
+## Paper trading with Alpaca
+
+**1. Add your keys.** Put your **paper** keys in `.env` as `ALPACA_API_KEY` and `ALPACA_SECRET_KEY`. Use a paper account that only this bot trades in: an unknown position blocks new purchases.
+
+**2. Check the connection.** This only reads:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\probe_alpaca.py
+```
+
+**3. Test how Alpaca handles stops.** During market hours, this places about $5 of paper orders and then sells what it bought. Do it once before the first session, and read the results in `data/alpaca_probe.txt`. The bot relies on two of them: the fractional stop must be ACCEPTED, and the second sell in part 4 must be REFUSED.
+
+```powershell
+.\.venv\Scripts\python.exe scripts\probe_alpaca.py --symbol XYZ --place-orders
+```
+
+**4. Choose symbols and switch modes** in `config/settings.yaml`. Heavily traded symbols work best, because the free data comes from one exchange (IEX) and quiet symbols have gaps.
+
+```yaml
+mode: paper
+paper:
+  watchlist: [ABC, XYZ]
+```
+
+**5. Start it** from 9:00 AM ET on a trading day. Keep the computer awake, and press Ctrl+C to stop.
+
+```powershell
+.\.venv\Scripts\python.exe -m trading_bot paper --allow-paper-orders
+```
+
+Many days will have no trades. The strategy needs a 5% dip within about 100 minutes, which is rare in large, calm stocks and ETFs.
+
+### How a position is protected
+
+1. A purchase fills. If only part of it fills, the rest is cancelled so the size is fixed.
+2. The bot places a stop at Alpaca, 2% below the entry price. Until then, normally a few seconds, the position has no stop.
+3. The trailing stop (3% below the highest price) runs in Python on completed 5-minute bars. The highest price is saved to Supabase on every bar.
+4. To sell, the bot cancels the stop, waits for Alpaca to confirm, checks whether the stop filled first, and only then sells what is left.
+
+| If | Then |
+|---|---|
+| Alpaca refuses a stop | The position is sold right away, and nothing more is bought that day |
+| Alpaca refuses a sale | The stop goes back on, and the sale is retried after a minute |
+| A stop expires or is cancelled | It is replaced, and nothing is bought until it is working |
+| It is 10 minutes before the close | Everything is sold, because Alpaca's fractional stops last only one day |
+| Something is still held after the close | It is reported, and gets a new stop at the next open |
 
 ## Safety rules worth knowing
 
 - **Daily loss baseline.** It is the previous session's closing equity, so overnight gaps count. A restart cannot reset it, and the lock lasts all session. It blocks new entries; it does not cap the loss.
-- **Exits.** Entry limits, the loss lock and the kill switch never block an exit. An exit signal is still not a guaranteed fill or price.
-- **Client-side exits depend on uptime.** Stops here exist only while the program is running, so they are allowed only with the mock broker. A real adapter must offer broker-held protection or the entry is refused.
-- **Overnight.** Positions are never liquidated automatically. An unprotected position is reported, and it blocks new entries the next session. Prices can gap past any stop level while the market is closed.
+- **Exits.** Entry limits, the loss lock and the kill switch never block an exit. A stop becomes a market order when it triggers, so the price can be worse than the stop, especially after a gap.
+- **One sell at a time.** The database allows only one working sell order per symbol, so a bug cannot sell the same shares twice.
+- **The bot must be running** for the trailing stop and the end-of-day sale. If it stops, only Alpaca's fixed stop remains, and only until the close.
 - **Settlement.** Sale proceeds cannot be reused until the next session (T+1).
 - **Uncertain orders.** Each order's ID is saved before it is sent. If a submission times out, the bot asks the broker what happened and never resends it.
-- **Database outage.** Nothing can be recorded, so no order is sent, exits included. The bot reconnects on the next bar and reloads its state; after three failed bars in a row it stops.
-- **Stopping early.** Ctrl+C cancels working entry orders, keeps positions, and prints the report.
+- **Database outage.** Nothing can be recorded, so no order is sent. Stops already at Alpaca keep working. The bot keeps reconnecting and reloads its state; after 10 minutes without a database it stops.
+- **Stopping early.** Ctrl+C cancels working purchases, makes sure positions have stops, keeps them, and prints the report.
 
 ## Known limits and untested assumptions
 
-- `AlpacaPaperBroker` is a stub that always raises an error.
-- There is no real-time loop yet. Disconnects and sleep gaps are tested only by simulation.
-- The offline calendar covers 2026-2027 and cannot know about unscheduled closures.
-- Mock fills use the next bar's open plus fixed slippage. Fees, spread and liquidity are not modeled.
-- Client-side exits do not run during a database outage. This is acceptable only with the mock broker.
-- pandas and NumPy are not used yet; exact decimal arithmetic is enough for these indicators.
-- Run one process at a time. There is no lock against two bots sharing a ledger.
+- The order code has been tested against a fake Alpaca server, not with real paper orders. The probe in step 3 checks the main assumptions, but not that stops expire at the close.
+- Stops trigger on trades across all exchanges, while the bot sees only IEX prices. A stop can fire at a price the bot never saw.
+- Paper fills ignore market impact, latency and fees, so real results would differ.
+- The lock against running two sessions covers one computer only.
+- The offline calendar used by `simulate` covers 2026-2027. Paper mode uses Alpaca's calendar and clock.
+- pandas and NumPy arrive with `alpaca-py`; the bot itself uses exact decimal arithmetic.
 
 ## Database security
 
@@ -162,6 +212,8 @@ The engine repeats these steps after every completed 5-minute bar.
 - **`.env` stays private.** It is gitignored, and `.claude/settings.json` tells Claude Code not to read it. Never paste it into a chat, and never put these credentials in a dashboard or website.
 
 ### Read-only AI access (optional)
+
+Alpaca also has an MCP server, but it can place orders and enables every tool by default. The bot does not use it. If you add it to an AI assistant for research, use paper keys and set `ALPACA_TOOLSETS=assets,stock-data,news`, which leaves out trading.
 
 The Supabase MCP server lets an AI assistant query the database. Keep it read-only and limited to this project:
 
@@ -182,20 +234,20 @@ $env:TEST_DATABASE_URL = "postgresql://postgres:test@127.0.0.1:54329/postgres"
 docker stop trading-bot-test-db
 ```
 
+`tests/test_alpaca_live_paper.py` checks the real paper API. It only reads, and runs only when you set `$env:RUN_ALPACA_PAPER_TESTS = "1"`.
+
 ## Local files
 
 `data/` holds the log, the kill-switch file and any SQLite database, and is gitignored. Each simulation has its own ledger, so runs do not affect each other. Older SQLite simulations are not copied to Supabase.
 
 ## Phase 2 checklist
 
-- [ ] Create Alpaca **paper** keys and put them in `.env`
-- [ ] Pin `alpaca-py` and check its current methods against the documentation
-- [ ] Confirm which order types work for fractional shares. Alpaca's fractional-trading page lists limit and stop orders, but its disclaimer says market orders only
-- [ ] Decide how positions are protected. Day-only stops do not cover overnight
-- [ ] Check what the free market data feed includes, and how delayed or sparse it is
-- [ ] Replace the offline calendar with Alpaca's calendar and clock
-- [ ] Add a `paper` mode with explicit opt-in, credential checks and the paper endpoint guard
-- [ ] Build the real-time loop: polling, reconnects, sleep/wake, single-instance lock
-- [ ] Implement `AlpacaPaperBroker`, and test timeouts, partial fills and restarts against it
-- [ ] Choose a real watchlist and verify each symbol is tradable and fractionable
-- [ ] Decide how protective exits should work while the database is down
+- [x] Supabase storage, restricted role and row level security
+- [x] `alpaca-py` adapter with a paper-only endpoint, calendar, clock and IEX data
+- [x] Broker-held stops, trailing exits and end-of-day sale
+- [x] Real-time loop with explicit opt-in
+- [ ] Run `002_protective_orders.sql` in Supabase
+- [ ] Run the order probe during market hours and review the results
+- [ ] Choose a watchlist
+- [ ] Complete a first supervised paper session, and compare Alpaca's dashboard with the report
+- [ ] Confirm that an unfilled day stop shows as expired after the close

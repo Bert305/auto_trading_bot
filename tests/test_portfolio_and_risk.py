@@ -6,7 +6,7 @@ import pytest
 
 from trading_bot.models import Fill, Side
 from trading_bot.portfolio import Ledger, LedgerError
-from trading_bot.risk import EntryContext, check_entry, check_exit, loss_threshold_hit
+from trading_bot.risk import EntryContext, check_entry, loss_threshold_hit, protective_stop_price
 from trading_bot.scheduler import Phase, StaticNyseCalendar, settlement_date
 
 AT = datetime(2026, 6, 16, 15, 0, tzinfo=UTC)
@@ -42,7 +42,7 @@ def test_no_shorts_and_no_borrowing(ledger):
 
 OK = EntryContext(
     phase=Phase.TRADING, price=D(100), kill_switch=False, loss_locked=False, data_problem=None,
-    unpriced_positions=False, blocking_issues=(), unprotected_overnight=(),
+    unpriced_positions=False, blocking_issues=(), unprotected=(), stop_refused_today=False,
     already_exposed=False, duplicate_signal=False, open_exposures=0, entries_today=0,
     settled_cash=D(200), reserved_cash=D(0),
 )
@@ -65,7 +65,8 @@ def test_reserve_and_working_orders_limit_the_budget(settings):
     [
         {"phase": Phase.EXIT_ONLY}, {"phase": Phase.RESEARCH}, {"kill_switch": True},
         {"loss_locked": True}, {"data_problem": "stale"}, {"unpriced_positions": True},
-        {"blocking_issues": ("unknown order",)}, {"unprotected_overnight": ("Y",)},
+        {"blocking_issues": ("unknown order",)}, {"unprotected": ("Y",)},
+        {"stop_refused_today": True},
         {"already_exposed": True}, {"duplicate_signal": True}, {"open_exposures": 3},
         {"entries_today": 3}, {"price": D(0)}, {"price": D("NaN")},
     ],
@@ -80,9 +81,17 @@ def test_loss_threshold_boundary(settings):
     assert loss_threshold_hit(D("195.00"), D(200), settings.risk)
 
 
-def test_exit_gate():
-    ok = dict(market_open=True, broker_connected=True, working_orders=False, sellable_qty=D(1))
-    assert check_exit(**ok) == ()
-    for change in ({"market_open": False}, {"broker_connected": False},
-                   {"working_orders": True}, {"sellable_qty": D(0)}):
-        assert check_exit(**{**ok, **change})
+def test_stop_price_rounds_towards_more_protection():
+    assert protective_stop_price(D("96.0192"), D("0.02")) == D("94.10")  # 94.0988
+    assert protective_stop_price(D(100), D("0.02")) == D("98.00")
+
+
+def test_failed_settlement_lookup_leaves_the_ledger_unchanged():
+    def no_calendar(day):
+        raise RuntimeError("offline")
+
+    ledger = Ledger(D(200), no_calendar)
+    ledger.apply_fill(fill(1, Side.BUY, "1", "20"))
+    with pytest.raises(RuntimeError):
+        ledger.apply_fill(fill(2, Side.SELL, "1", "25"))
+    assert ledger.cash == 180 and ledger.positions["X"].qty == 1

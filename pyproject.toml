@@ -9,6 +9,7 @@ description = "Local, paper-only algorithmic trading research platform (Phase 1:
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = [
+    "alpaca-py==0.45.0",
     "PyYAML==6.0.5",
     "psycopg[binary]==3.3.11",
     "python-dotenv==1.2.5",

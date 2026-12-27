@@ -58,6 +58,7 @@ class RiskConfig:
     entry_order_ttl_minutes: int
     min_order_notional: Decimal
     settlement_days: int
+    flatten_minutes_before_close: int
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,13 @@ class StorageConfig:
 
 
 @dataclass(frozen=True)
+class PaperConfig:
+    watchlist: tuple[str, ...]
+    poll_seconds: int
+    bar_delay_seconds: int
+
+
+@dataclass(frozen=True)
 class Settings:
     mode: str
     broker: BrokerConfig
@@ -76,6 +84,7 @@ class Settings:
     strategy: StrategyConfig
     risk: RiskConfig
     storage: StorageConfig
+    paper: PaperConfig
 
 
 def load_settings(path: Path = DEFAULT_CONFIG) -> Settings:
@@ -136,16 +145,21 @@ def _validate(s: Settings) -> None:
             raise ConfigError(message)
 
     require(
-        s.mode == "dry_run",
-        f"mode {s.mode!r} is not available: only 'dry_run' exists in Phase 1 "
-        "(paper arrives in Phase 2; live trading is out of scope)",
+        s.mode in ("dry_run", "paper"),
+        f"mode {s.mode!r} is not available: use 'dry_run' or 'paper' (there is no live trading)",
     )
     assert_paper_endpoint(s.broker.endpoint)
     require(0 <= s.broker.mock_slippage_bps < 1000, "mock_slippage_bps must be in [0, 1000)")
 
     require(bool(s.watchlist), "watchlist must not be empty")
-    require(len(set(s.watchlist)) == len(s.watchlist), "watchlist contains duplicates")
-    require(all(w and w == w.strip().upper() for w in s.watchlist), "symbols must be uppercase")
+    if s.mode == "paper":
+        require(bool(s.paper.watchlist), "paper mode needs at least one symbol in paper.watchlist")
+    for symbols in (s.watchlist, s.paper.watchlist):
+        require(len(set(symbols)) == len(symbols), "watchlist contains duplicates")
+        require(all(w and w == w.strip().upper() for w in symbols), "symbols must be uppercase")
+    # Each pass makes about 5 requests and Alpaca allows 200 per minute.
+    require(3 <= s.paper.poll_seconds <= 30, "paper.poll_seconds must be between 3 and 30")
+    require(0 <= s.paper.bar_delay_seconds <= 60, "paper.bar_delay_seconds must be 0 to 60")
 
     require(s.storage.backend in ("supabase", "sqlite"), "storage.backend must be supabase or sqlite")
 
@@ -167,6 +181,10 @@ def _validate(s: Settings) -> None:
         require(getattr(r, name) > 0, f"{name} must be positive")
     require(r.min_cash_reserve >= 0, "min_cash_reserve must not be negative")
     require(r.no_entry_last_minutes >= 0, "no_entry_last_minutes must not be negative")
+    require(
+        0 <= r.flatten_minutes_before_close <= r.no_entry_last_minutes,
+        "flatten_minutes_before_close must not be longer than no_entry_last_minutes",
+    )
     require(0 <= r.entry_limit_buffer_pct < Decimal("0.05"), "entry_limit_buffer_pct must be < 5%")
     require(
         r.max_position + r.min_cash_reserve <= r.initial_allocation,

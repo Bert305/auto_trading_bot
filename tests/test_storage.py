@@ -1,16 +1,20 @@
 """Storage contract (both databases) and the PostgreSQL security rules."""
 
+import os
+import sqlite3
 import uuid
+from contextlib import closing
 from datetime import UTC, date, datetime
 from decimal import Decimal as D
 
 import psycopg
 import pytest
+from conftest import MIGRATIONS
 
 from trading_bot.config import PROJECT_ROOT, ConfigError
-from trading_bot.models import Fill, Order, OrderType, Side
+from trading_bot.models import Fill, Order, OrderStatus, OrderType, Purpose, Side
 from trading_bot.postgres_storage import TABLES, PostgresStorage, connection_options
-from trading_bot.storage import DailyRecord, DuplicateOrderError, StorageError
+from trading_bot.storage import DailyRecord, DuplicateOrderError, SQLiteStorage, StorageError
 
 AT = datetime(2026, 6, 16, 15, 0, tzinfo=UTC)
 DAY = date(2026, 6, 16)
@@ -19,7 +23,13 @@ QTY, PRICE = D("0.519804123456789012345"), D("96.01920000000000000000000001")
 
 
 def order(client_id):
-    return Order(client_id, "X", Side.BUY, OrderType.LIMIT, QTY, PRICE, DAY, AT, "why")
+    return Order(client_id, "X", Side.BUY, OrderType.LIMIT, QTY, PRICE, DAY, AT, "why",
+                 Purpose.ENTRY)
+
+
+def stop(client_id, status=OrderStatus.ACCEPTED):
+    return Order(client_id, "X", Side.SELL, OrderType.STOP, QTY, None, DAY, AT, "why",
+                 Purpose.STOP, stop_price=PRICE, status=status)
 
 
 @pytest.fixture
@@ -51,6 +61,17 @@ def test_orders_and_fills_are_recorded_once(store):
     assert len(store.orders()) == len(store.fills()) == 1
 
 
+def test_only_one_working_sell_per_symbol(store):
+    sid = store.strategy_id
+    store.insert_order(sid, stop(f"a-{sid}"))
+    assert store.working_orders() == [stop(f"a-{sid}")]
+    with pytest.raises(StorageError):
+        store.insert_order(sid, stop(f"b-{sid}"))
+    store.update_order(stop(f"a-{sid}", OrderStatus.CANCELED), AT)
+    store.insert_order(sid, stop(f"b-{sid}"))
+    assert [o.client_order_id for o in store.working_orders()] == [f"b-{sid}"]
+
+
 def test_failed_transaction_saves_nothing(store):
     sid = store.strategy_id
     store.insert_order(sid, order(f"o-{sid}"))
@@ -70,6 +91,34 @@ def test_loss_lock_and_baseline_cannot_be_reset(store):
 def test_naive_datetimes_are_refused(store):
     with pytest.raises(ValueError):
         store.finish_run("x", "COMPLETED", datetime(2026, 1, 1))
+
+
+OLD_ROWS = """
+INSERT INTO strategy_runs (run_id, strategy_id, mode, started_at, status)
+    VALUES ('r', 's', 'dry_run', '2026-06-16T14:00:00+00:00', 'COMPLETED');
+INSERT INTO orders (client_order_id, strategy_id, run_id, session_date, symbol, side, order_type,
+                    qty, limit_price, filled_qty, status, reason, created_at, updated_at) VALUES
+    ('o1', 's', 'r', '2026-06-16', 'X', 'BUY', 'LIMIT', '1', '10', '1', 'FILLED', '',
+     '2026-06-16T14:00:00+00:00', '2026-06-16T14:00:00+00:00'),
+    ('o2', 's', 'r', '2026-06-16', 'X', 'SELL', 'MARKET', '1', NULL, '1', 'FILLED', '',
+     '2026-06-16T14:05:00+00:00', '2026-06-16T14:05:00+00:00');
+INSERT INTO fills (fill_id, client_order_id, strategy_id, symbol, side, qty, price, filled_at)
+    VALUES ('f1', 'o1', 's', 'X', 'BUY', '1', '10', '2026-06-16T14:00:00+00:00');
+"""
+
+
+def test_sqlite_upgrade_keeps_existing_orders(tmp_path):
+    path = tmp_path / "old.db"
+    first = (PROJECT_ROOT / "migrations/sqlite/001_initial.sql").read_text(encoding="utf-8")
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(first + OLD_ROWS + "CREATE TABLE schema_migrations (name TEXT);"
+                         "INSERT INTO schema_migrations VALUES ('001_initial.sql');")
+    with closing(SQLiteStorage(path, "s")) as storage:
+        assert [o.purpose for o in storage.orders()] == [Purpose.ENTRY, Purpose.EXIT]
+        assert len(storage.fills()) == 1
+        assert storage._run("PRAGMA foreign_key_check").fetchall() == []
+        with pytest.raises(StorageError):  # foreign keys are enforced again
+            storage.save_fill(Fill("f9", "missing", "X", Side.BUY, D(1), D(1), AT))
 
 
 # --- connection URL ---------------------------------------------------------
@@ -159,7 +208,7 @@ def test_rls_hides_rows_even_if_a_grant_slips_in(pg_urls, pg_store):
     "sql",
     [
         "DELETE FROM fills", "TRUNCATE risk_events", "DROP TABLE orders",
-        "UPDATE orders SET qty = 1", "UPDATE fills SET price = 1",
+        "UPDATE orders SET qty = 1", "UPDATE orders SET stop_price = 1", "UPDATE fills SET price = 1",
         "UPDATE daily_performance SET baseline_equity = 1",
     ],
 )
@@ -173,13 +222,14 @@ def test_bot_cannot_rewrite_history(pg_store, sql):
     ("column", "value"),
     [("qty", "'NaN'"), ("qty", "0"), ("qty", "'Infinity'"), ("limit_price", "NULL"),
      ("limit_price", "'NaN'"), ("filled_qty", "'NaN'"), ("filled_qty", "2"),
-     ("status", "'FILLED'"), ("side", "'SHORT'")],
+     ("status", "'FILLED'"), ("side", "'SHORT'"), ("side", "'SELL'"), ("stop_price", "5"),
+     ("order_type", "'STOP'"), ("time_in_force", "'IOC'"), ("purpose", "'EXIT'")],
 )
 def test_invalid_orders_are_refused_by_the_database(pg_store, column, value):
     values = {"client_order_id": "'bad'", "strategy_id": "'s'", "run_id": "?",
               "session_date": "'2026-06-16'", "symbol": "'X'", "side": "'BUY'",
               "order_type": "'LIMIT'", "qty": "1", "limit_price": "10", "filled_qty": "0",
-              "status": "'ACCEPTED'", "reason": "''", "created_at": "now()", "updated_at": "now()"}
+              "status": "'ACCEPTED'", "reason": "''", "purpose": "'ENTRY'", "created_at": "now()", "updated_at": "now()"}
     sql = "INSERT INTO orders ({}) VALUES ({})"
     with pytest.raises(StorageError, match="check constraint"):
         changed = {**values, column: value}
@@ -206,6 +256,30 @@ def test_missing_migration_is_explained(pg_urls):
                 PostgresStorage(pg_urls[1], "x")
         finally:
             owner.execute("ALTER TABLE fills ENABLE ROW LEVEL SECURITY")
+
+
+@pg
+def test_second_migration_keeps_existing_orders_and_is_required(pg_urls):
+    first, second = (p.read_text(encoding="utf-8") for p in MIGRATIONS)
+    name = f"trading_bot_test_{uuid.uuid4().hex[:12]}"
+    admin_url = os.environ["TEST_DATABASE_URL"]
+    with psycopg.connect(admin_url, autocommit=True) as admin:
+        admin.execute(f"CREATE DATABASE {name} OWNER test_owner")
+        try:
+            owner_url, bot_url = (u.rsplit("/", 1)[0] + f"/{name}" for u in pg_urls)
+            with psycopg.connect(owner_url, autocommit=True) as db:
+                db.execute("GRANT USAGE ON SCHEMA public TO service_role")
+                db.execute(first)
+                db.execute(OLD_ROWS)
+                with pytest.raises(StorageError, match="002_protective_orders.sql"):
+                    PostgresStorage(bot_url, "s")
+                db.execute(second)
+            storage = PostgresStorage(bot_url, "s")
+            assert [o.purpose for o in storage.orders()] == [Purpose.ENTRY, Purpose.EXIT]
+            assert all(ok for _, ok in storage.security_report())
+            storage.close()
+        finally:
+            admin.execute(f"DROP DATABASE {name} WITH (FORCE)")
 
 
 @pg

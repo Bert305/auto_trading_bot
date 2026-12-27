@@ -32,7 +32,7 @@ DAY = date(2026, 6, 16)
 DIP = ["100", "97", "94", "94", "96"]
 
 
-MIGRATION = PROJECT_ROOT / "migrations" / "postgres" / "001_initial.sql"
+MIGRATIONS = sorted((PROJECT_ROOT / "migrations" / "postgres").glob("*.sql"))
 # The parts of a Supabase project that the migration depends on, including its
 # default of granting everything on new tables to the public API roles.
 SUPABASE_ROLES = """
@@ -76,7 +76,8 @@ def pg_urls():
                 for kind in ("TABLES", "SEQUENCES"):
                     db.execute(f"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON {kind}"
                                " TO anon, authenticated, service_role")
-                db.execute(MIGRATION.read_text(encoding="utf-8"))
+                for migration in MIGRATIONS:
+                    db.execute(migration.read_text(encoding="utf-8"))
             yield owner, bot
         finally:
             admin.execute(f"DROP DATABASE {name} WITH (FORCE)")
@@ -156,10 +157,12 @@ class Harness:
             self.bar += 1
             self.clock.set(self.session.open + self.bar * FIVE)
             self.broker.advance(self.clock.now())
+            if self.clock.now() >= self.session.close:
+                self.broker.expire_day_orders()
             self.engine.step()
 
-    def orders(self, side=None):
-        return [o for o in self.storage.orders() if side is None or o.side == side]
+    def orders(self, purpose=None):
+        return [o for o in self.storage.orders() if purpose is None or o.purpose == purpose]
 
     def kinds(self):
         return [e.kind for e in self.storage.events(self.engine.run_id)]

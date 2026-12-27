@@ -12,10 +12,11 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from .broker import MockBroker
+from .broker import BrokerError, MockBroker
 from .config import DEFAULT_CONFIG, PROJECT_ROOT, ConfigError, Settings, load_settings
 from .engine import TradingEngine
 from .market_data import SCENARIOS, build_scenario
+from .paper import run_paper
 from .postgres_storage import PostgresStorage, database_url_from_env
 from .reporting import session_report
 from .scheduler import (
@@ -40,6 +41,7 @@ def open_storage(settings: Settings, strategy_id: str) -> SqlStorage:
 
 
 def simulate(settings: Settings, scenario: str, day: date) -> int:
+    settings = replace(settings, mode="dry_run")  # never touches Alpaca
     calendar = StaticNyseCalendar()
     session = calendar.session(day)
     if session is None:
@@ -136,7 +138,7 @@ def kill_switch(path: Path, action: str) -> int:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="trading-bot", description="Paper-only trading research bot (Phase 1: offline)."
+        prog="trading-bot", description="Paper-only trading research bot. There is no live mode."
     )
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument(
@@ -149,6 +151,8 @@ def _parser() -> argparse.ArgumentParser:
     sim = commands.add_parser("simulate", help="run one simulated session instantly")
     sim.add_argument("--scenario", choices=sorted(SCENARIOS), default="demo")
     sim.add_argument("--date", type=date.fromisoformat, default=DEFAULT_SIM_DATE)
+    paper = commands.add_parser("paper", help="trade today's session in the Alpaca paper account")
+    paper.add_argument("--allow-paper-orders", action="store_true", help="required confirmation")
     kill = commands.add_parser("kill-switch", help="block or allow new entries")
     kill.add_argument("action", choices=("on", "off", "status"))
     return parser
@@ -184,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "kill-switch":
             return kill_switch(settings.storage.kill_switch_path, args.action)
         _setup_logging(settings.storage.sqlite_path.parent)
+        if args.command == "paper":
+            return run_paper(settings, open_storage, args.allow_paper_orders)
         return simulate(settings, args.scenario, args.date)
     except (ConfigError, CalendarError) as exc:
         print(f"Cannot start: {exc}", file=sys.stderr)
@@ -191,6 +197,9 @@ def main(argv: list[str] | None = None) -> int:
     except StorageError as exc:
         print(f"Database problem: {exc}", file=sys.stderr)
         return 3
+    except BrokerError as exc:
+        print(f"Alpaca problem: {exc}", file=sys.stderr)
+        return 4
 
 
 if __name__ == "__main__":

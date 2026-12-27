@@ -1,7 +1,6 @@
 import pytest
 import yaml
 
-from trading_bot.broker import AlpacaPaperBroker
 from trading_bot.config import DEFAULT_CONFIG, PAPER_ENDPOINT, ConfigError, parse_settings
 
 
@@ -9,7 +8,9 @@ from trading_bot.config import DEFAULT_CONFIG, PAPER_ENDPOINT, ConfigError, pars
     ("section", "key", "value"),
     [
         (None, "mode", "live"),
-        (None, "mode", "paper"),
+        (None, "mode", "paper"),  # with an empty paper watchlist
+        ("paper", "poll_seconds", 0),
+        ("risk", "flatten_minutes_before_close", 20),
         (None, "surprise", 1),
         (None, "watchlist", []),
         (None, "watchlist", ["A", "A"]),
@@ -28,9 +29,3 @@ def test_unsafe_settings_are_refused(section, key, value):
     with pytest.raises(ConfigError):
         parse_settings(raw)
 
-
-def test_alpaca_stub_refuses_live_endpoint_and_is_not_implemented():
-    with pytest.raises(ConfigError):
-        AlpacaPaperBroker("https://api.alpaca.markets")
-    with pytest.raises(NotImplementedError):
-        AlpacaPaperBroker(PAPER_ENDPOINT)

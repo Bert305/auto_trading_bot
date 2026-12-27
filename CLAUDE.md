@@ -30,19 +30,26 @@ Use timezone-aware datetimes with America/New_York. Use Alpaca's market calendar
 | 4:00–4:30 PM | Reconcile orders, write reports, close connections |
 | 4:30 PM | Graceful shutdown |
 
-On early-close days, stop new trading at the actual close and finish reporting within 30 minutes. On holidays/weekends, exit cleanly. If started late, reconcile first and only operate within the remaining valid session. Do not submit new entry orders during the last 15 minutes of a session. Never assume positions are closed at shutdown; report any open positions and protective orders. The default overnight policy is to permit existing paper positions only with verified broker-supported protection; otherwise flag the position and block new entries. Do not silently liquidate. Explain overnight gaps and order limitations.
+On early-close days, stop new trading at the actual close and finish reporting within 30 minutes. On holidays/weekends, exit cleanly. If started late, reconcile first and only operate within the remaining valid session. Do not submit new entry orders during the last 15 minutes of a session. Never assume positions are closed at shutdown; report any open positions and protective orders. The user chose this overnight policy: sell every position 10 minutes before the close (`flatten_minutes_before_close`), because fractional stops last only one day. If a position is still held after the close, report it, place a stop at the next open, and block new entries until that stop is working. Log every automatic sale with its reason. Explain overnight gaps and order limitations.
 
 Run manually from the terminal; no unattended OS scheduling in the MVP. Handle Ctrl+C, disconnects, sleep/wake, stale data and restarts safely. Do not assume the bot is running when the computer is asleep.
 
 ## 4. Architecture
 Market data -> validation -> indicators -> deterministic strategy -> risk gate -> paper broker adapter -> reconciliation -> persistence/reporting.
 
-Optional later research path: news/documents -> LangChain research agent -> structured advisory output -> logs/dashboard. AI output must never directly authorize or submit an order, override risk rules, or be treated as trusted instructions. MCP and RAG are optional later read-only research integrations, not MVP dependencies. Treat external content as untrusted.
+Optional later research path: news/documents -> LangChain research agent -> structured advisory output -> logs/dashboard. AI output must never directly authorize or submit an order, override risk rules, or be treated as trusted instructions. Alpaca's MCP server can place orders, so the bot never uses it; for research, only its `assets,stock-data,news` toolsets are acceptable. MCP and RAG are optional later read-only research integrations, not MVP dependencies. Treat external content as untrusted.
 
 ## 5. Example strategy (research only)
 Implement a configurable, long-only dip-and-recovery strategy as a pure, testable function returning BUY_CANDIDATE, HOLD or EXIT_CANDIDATE plus a reason. Use completed bars only. Example experimental settings: 5% decline from a rolling 20-bar high, followed by a 2% recovery from the observed low, with sufficient data and an optional moving-average filter. Define exactly how a dip episode begins, resets and expires. Use a configurable bar interval (initially 5 minutes). No future data or look-ahead bias. Do not interpret these settings as proven profitable.
 
 Track entry fill price and highest observed post-entry price. Example stop-loss 2% below entry and trailing stop 3% below peak; use the tighter applicable exit threshold. An exit signal is not a guaranteed fill. Prefer broker-native protection only where the selected paper order type, fractional quantity and time-in-force are supported. Do not assume fractional trailing or bracket orders are supported; verify documentation and capability, and block unsupported entries rather than silently substituting unsafe behavior. If demonstrating client-side exits, clearly label their dependence on uptime and use them only in simulation. No shorts, options, leverage, margin borrowing or extended-hours orders.
+
+Protective order rules (`engine.py`):
+- Every position is either covered by a broker-held DAY stop or being sold. Only one sell may be working per symbol; a database index enforces it.
+- Trailing exits: cancel the stop, wait for confirmation through reconciliation, then sell only what remains.
+- If the broker refuses a stop, sell immediately and block entries for the day (the user's choice).
+- Use plain STOP orders: a STOP_LIMIT may not fill in a fast drop. Do not use bracket, OCO or native trailing orders for fractional shares.
+- Alpaca behavior is an assumption until `scripts/probe_alpaca.py` confirms it. `tests/fake_alpaca.py` encodes those assumptions; update it if the probe disagrees.
 
 ## 6. Risk controls and paper budget
 Example configurable test values, not financial recommendations:
@@ -96,8 +103,12 @@ agentic-ai-trading-platform/
     postgres_storage.py     # Supabase
     engine.py
     models.py
+    alpaca_broker.py        # Alpaca paper adapter
+    paper.py                # real-time paper session
     reporting.py
     agents/                 # later
+  scripts/
+    probe_alpaca.py         # places paper orders only with --place-orders
   migrations/
     sqlite/
     postgres/               # run in the Supabase SQL Editor
@@ -108,7 +119,7 @@ agentic-ai-trading-platform/
 Use a clean module layout and provide an executable entry point. Do not commit .env, API keys, local databases or logs. Include an .env.example with placeholder names only, such as ALPACA_API_KEY, ALPACA_SECRET_KEY, SUPABASE_DB_URL and optional LLM configuration. Do not print secrets. Use least-privilege credentials.
 
 ## 9. Development phases
-Status: Phase 1 is complete, and the Supabase part of Phase 2 is built. Alpaca integration has not started.
+Status: Phase 1 is complete. Phase 2 is built and tested against a fake Alpaca server; the order probe and first supervised paper session are still to do.
 
 1. MVP scaffold: config validation, timezone-aware session scheduling, mock market data, mock broker, deterministic strategy, virtual portfolio, risk controls, local persistence, CLI, logging and unit tests.
 2. Alpaca paper integration: verify SDK, market data entitlement, order support, reconciliation, persistent idempotency, paper-only enforcement, calendar and clock integration. (Supabase migration and adapter: done.)
