@@ -246,8 +246,8 @@ docker stop trading-bot-test-db
 - [x] `alpaca-py` adapter with a paper-only endpoint, calendar, clock and IEX data
 - [x] Broker-held stops, trailing exits and end-of-day sale
 - [x] Real-time loop with explicit opt-in
-- [ ] Run `002_protective_orders.sql` in Supabase
+- [x] Run `002_protective_orders.sql` in Supabase
 - [ ] Run the order probe during market hours and review the results
-- [ ] Choose a watchlist
+- [x] Choose a watchlist
 - [ ] Complete a first supervised paper session, and compare Alpaca's dashboard with the report
 - [ ] Confirm that an unfilled day stop shows as expired after the close
