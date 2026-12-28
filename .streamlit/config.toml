@@ -1,0 +1,16 @@
+[server]
+address = "127.0.0.1"     # this computer only, never the local network
+showEmailPrompt = false
+
+[browser]
+gatherUsageStats = false
+
+[client]
+showErrorDetails = "none"  # details stay in the terminal
+toolbarMode = "minimal"
+
+[theme.light]
+primaryColor = "#257de0"
+
+[theme.dark]
+primaryColor = "#338ced"

@@ -107,6 +107,7 @@ agentic-ai-trading-platform/
     paper.py                # real-time paper session
     backtest/               # history, replay, comparisons, fixed test rules
     reporting.py
+    dashboard/              # read-only Streamlit page: data.py loads, app.py displays
     agents/                 # later
   scripts/
     probe_alpaca.py         # places paper orders only with --place-orders
@@ -120,7 +121,9 @@ agentic-ai-trading-platform/
 Use a clean module layout and provide an executable entry point. Do not commit .env, API keys, local databases or logs. Include an .env.example with placeholder names only, such as ALPACA_API_KEY, ALPACA_SECRET_KEY, SUPABASE_DB_URL and optional LLM configuration. Do not print secrets. Use least-privilege credentials.
 
 ## 9. Development phases
-Status: Phases 1 and 2 are complete; the order probe and first paper session succeeded on 2026-12-28. Phase 3 is in progress.
+Status: Phases 1 and 2 are complete; the order probe and first paper session succeeded on 2026-12-28. Phase 3 is paused: both ideas failed, and the user left research decisions to Claude, who chose to pause new strategy ideas and keep 2022-2026 unseen. Phase 5 (dashboard) was built before Phase 4.
+
+Dashboard rules: it stays read-only (`read_only=True` storage), bound to 127.0.0.1, and gets no broker or AI keys. Never add a control that trades, cancels or changes settings.
 
 Backtest rules: tune settings on `develop` (2016-2021) only. Do not download, run or inspect `validate` or `final` without the user's go-ahead, and run `final` once. Never change `backtest/plan.py` pass marks, periods or groups in response to results. Report failures plainly.
 

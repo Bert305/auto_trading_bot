@@ -70,8 +70,9 @@ def connection_options(url: str) -> dict[str, Any]:
 class PostgresStorage(SqlStorage):
     _insertion_order = "seq"
 
-    def __init__(self, url: str, strategy_id: str) -> None:
+    def __init__(self, url: str, strategy_id: str, read_only: bool = False) -> None:
         super().__init__(strategy_id)
+        self._read_only = read_only
         self._options = connection_options(url)
         self._db = self._connect()
         try:
@@ -97,6 +98,8 @@ class PostgresStorage(SqlStorage):
             db.execute("SET statement_timeout = '15s'")
             # From here on only the privileges granted to this role apply.
             db.execute(f"SET ROLE {DB_ROLE}")
+            if self._read_only:  # PostgreSQL itself then refuses every write
+                db.execute("SET default_transaction_read_only = on")
         except psycopg.Error as exc:
             db.close()
             kind = StorageUnavailable if _is_connection_problem(exc) else StorageError

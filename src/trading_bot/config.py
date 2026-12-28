@@ -77,6 +77,11 @@ class PaperConfig:
 
 
 @dataclass(frozen=True)
+class DashboardConfig:
+    monthly_service_cost: Decimal
+
+
+@dataclass(frozen=True)
 class Settings:
     mode: str
     broker: BrokerConfig
@@ -85,6 +90,7 @@ class Settings:
     risk: RiskConfig
     storage: StorageConfig
     paper: PaperConfig
+    dashboard: DashboardConfig
 
 
 def load_settings(path: Path = DEFAULT_CONFIG) -> Settings:
@@ -161,6 +167,7 @@ def _validate(s: Settings) -> None:
     require(3 <= s.paper.poll_seconds <= 30, "paper.poll_seconds must be between 3 and 30")
     require(0 <= s.paper.bar_delay_seconds <= 60, "paper.bar_delay_seconds must be 0 to 60")
 
+    require(s.dashboard.monthly_service_cost >= 0, "monthly_service_cost must not be negative")
     require(s.storage.backend in ("supabase", "sqlite"), "storage.backend must be supabase or sqlite")
 
     st = s.strategy

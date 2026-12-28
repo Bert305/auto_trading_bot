@@ -106,6 +106,7 @@ Run each as `python -m trading_bot <command>`.
 | `simulate --date 2026-11-27` | Any date in 2026-2027; this one closes early |
 | `paper --allow-paper-orders` | Trades today's session in your Alpaca paper account (see below) |
 | `backtest download` / `backtest run` | Replays past prices (see Backtesting) |
+| `dashboard` | Opens the read-only page (see Dashboard) |
 | `kill-switch on` / `off` / `status` | Blocks new entries, including in simulations |
 
 The default `demo` scenario shows a trailing-stop exit, a crash that fires a broker-held stop and trips the $5 daily loss threshold, and a later entry being refused because of it.
@@ -135,6 +136,7 @@ The engine runs a full pass after every completed 5-minute bar. In paper mode it
 | `storage.py` | Storage interface, the queries both databases share, and SQLite |
 | `postgres_storage.py` | Supabase connection, transactions and security checks |
 | `engine.py` | Runs the steps in order and keeps every position protected |
+| `dashboard/` | The read-only page: `data.py` loads and calculates, `app.py` displays |
 | `backtest/` | Historical data, replay, comparisons and the fixed test rules |
 | `reporting.py`, `main.py` | End-of-session report and command line |
 | `models.py` | Shared data types |
@@ -185,6 +187,22 @@ Many days will have no trades. The strategy needs a 5% dip within about 100 minu
 | A stop expires or is cancelled | It is replaced, and nothing is bought until it is working |
 | It is 10 minutes before the close | Everything is sold, because Alpaca's fractional stops last only one day |
 | Something is still held after the close | It is reported, and gets a new stop at the next open |
+
+## Dashboard
+
+A local page showing the paper account, simulated runs, trades, risk events, backtest results and estimated costs. Install it once, then start it:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dashboard]"
+.\.venv\Scripts\python.exe -m trading_bot dashboard
+```
+
+It opens at http://127.0.0.1:8501 and rereads the database every minute. Press Ctrl+C in the terminal to stop it. It can run in a second terminal while the bot trades.
+
+- It cannot trade or change anything. Its database connection is read-only, so PostgreSQL refuses any write, and the process is not given the Alpaca, Tiingo or AI keys.
+- Only this computer can open it. There is no login, so do not put it on the internet or change the address.
+- Prices are the ones the bot last saved, not live quotes.
+- Fees and slippage on the Costs tab are estimates and are not subtracted from the results.
 
 ## Backtesting
 
@@ -292,6 +310,15 @@ docker stop trading-bot-test-db
 - [x] Choose a watchlist
 - [x] Complete a first supervised paper session, and compare Alpaca's dashboard with the report
 - [x] Day stops end at the close: Alpaca showed a 4:00 PM expiry on every test order (not yet watched on an unfilled stop)
+
+## Phase 5 checklist
+
+Done before Phase 4 (AI research, optional) because it is more useful now.
+
+- [x] Read-only database connection, checked against Supabase
+- [x] Page with portfolio, positions, signals, orders, fills, risk events, sessions, backtests and costs
+- [ ] Open it yourself and check it against a session report
+- [ ] Watch it during a live paper session
 
 ## Phase 3 checklist
 

@@ -47,3 +47,6 @@ paper:
   watchlist: [SPY, QQQ, NVDA, TSLA, AMD]              # your choice of real symbols, for example [ABC, XYZ]
   poll_seconds: 5            # how often orders and stops are checked
   bar_delay_seconds: 10      # wait after each bar closes for its data to arrive
+
+dashboard:
+  monthly_service_cost: "0"  # what you really pay per month (Supabase, Alpaca, AI), in dollars

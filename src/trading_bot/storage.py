@@ -18,6 +18,7 @@ from typing import Any, Protocol
 
 from .config import PROJECT_ROOT
 from .models import (
+    Action,
     Bar,
     Fill,
     Order,
@@ -63,6 +64,16 @@ class RiskEvent:
     symbol: str | None
     message: str
     occurred_at: datetime
+
+
+@dataclass(frozen=True)
+class RunRecord:
+    run_id: str
+    strategy_id: str
+    mode: str
+    started_at: datetime
+    finished_at: datetime | None
+    status: str
 
 
 class Storage(Protocol):
@@ -252,12 +263,7 @@ class SqlStorage(ABC):
             " ORDER BY session_date DESC LIMIT 1",
             (self.strategy_id, day),
         ).fetchone()
-        if not r:
-            return None
-        return DailyRecord(
-            _day(r["session_date"]), _dec(r["baseline_equity"]), _dec(r["ending_equity"]),
-            _dec(r["realized_pnl"]), _dec(r["unrealized_pnl"]), bool(r["loss_locked"]),
-        )
+        return _daily_record(r) if r else None
 
     def save_daily(self, record: DailyRecord, now: datetime) -> None:
         # The baseline is written once per session and the lock never clears,
@@ -289,14 +295,74 @@ class SqlStorage(ABC):
             for r in rows
         ]
 
+    # --- used only by the dashboard ---
+
+    def all_runs(self, limit: int) -> list[RunRecord]:
+        """Newest first, across every ledger in the database."""
+        rows = self._run("SELECT * FROM strategy_runs ORDER BY started_at DESC LIMIT ?", (limit,))
+        return [_run_record(r) for r in rows]
+
+    def ledger_runs(self, limit: int) -> list[RunRecord]:
+        """Newest first, for this ledger only."""
+        rows = self._run(
+            "SELECT * FROM strategy_runs WHERE strategy_id = ? ORDER BY started_at DESC LIMIT ?",
+            (self.strategy_id, limit),
+        )
+        return [_run_record(r) for r in rows]
+
+    def recent_signals(self, limit: int) -> list[Signal]:
+        rows = self._run(
+            "SELECT * FROM signals WHERE strategy_id = ? ORDER BY id DESC LIMIT ?",
+            (self.strategy_id, limit),
+        )
+        return [
+            Signal(symbol=r["symbol"], bar_end=_time(r["bar_end"]), action=Action(r["action"]),
+                   price=_dec(r["price"]), reason=r["reason"])
+            for r in rows
+        ]
+
+    def recent_events(self, limit: int) -> list[RiskEvent]:
+        rows = self._run(
+            "SELECT * FROM risk_events WHERE strategy_id = ? ORDER BY id DESC LIMIT ?",
+            (self.strategy_id, limit),
+        )
+        return [
+            RiskEvent(r["kind"], r["severity"], r["symbol"], r["message"], _time(r["occurred_at"]))
+            for r in rows
+        ]
+
+    def daily_history(self) -> list[tuple[DailyRecord, datetime]]:
+        """Every session, oldest first, with the time it was last updated."""
+        rows = self._run(
+            "SELECT * FROM daily_performance WHERE strategy_id = ? ORDER BY session_date",
+            (self.strategy_id,),
+        )
+        return [(_daily_record(r), _time(r["updated_at"])) for r in rows]
+
+    def last_mark(self, symbol: str, opened_at: datetime) -> tuple[Decimal, datetime] | None:
+        row = self._run(
+            "SELECT mark_price, captured_at FROM positions_snapshots WHERE strategy_id = ?"
+            " AND symbol = ? AND opened_at = ? ORDER BY id DESC LIMIT 1",
+            (self.strategy_id, symbol, opened_at),
+        ).fetchone()
+        return (_dec(row["mark_price"]), _time(row["captured_at"])) if row else None
+
 
 class SQLiteStorage(SqlStorage):
     """Offline storage for tests and development without Supabase."""
 
     _insertion_order = "rowid"
 
-    def __init__(self, path: Path | str, strategy_id: str) -> None:
+    def __init__(self, path: Path | str, strategy_id: str, read_only: bool = False) -> None:
         super().__init__(strategy_id)
+        if read_only:
+            if not Path(path).exists():
+                raise StorageError(f"there is no local database yet at {path}")
+            # SQLite itself refuses every write on this connection.
+            uri = f"{Path(path).resolve().as_uri()}?mode=ro"
+            self._db = sqlite3.connect(uri, uri=True, isolation_level=None)
+            self._db.row_factory = sqlite3.Row
+            return
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         # isolation_level=None: each statement commits unless inside transaction().
@@ -374,6 +440,20 @@ def _time(value: Any) -> datetime:
 
 def _day(value: Any) -> date:
     return value if isinstance(value, date) else date.fromisoformat(value)
+
+
+def _run_record(r: Any) -> RunRecord:
+    return RunRecord(
+        r["run_id"], r["strategy_id"], r["mode"], _time(r["started_at"]),
+        None if r["finished_at"] is None else _time(r["finished_at"]), r["status"],
+    )
+
+
+def _daily_record(r: Any) -> DailyRecord:
+    return DailyRecord(
+        _day(r["session_date"]), _dec(r["baseline_equity"]), _dec(r["ending_equity"]),
+        _dec(r["realized_pnl"]), _dec(r["unrealized_pnl"]), bool(r["loss_locked"]),
+    )
 
 
 def _order(r: Any) -> Order:

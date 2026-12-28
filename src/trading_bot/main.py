@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import logging
+import os
+import subprocess
 import sys
 import uuid
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 from .broker import BrokerError, MockBroker
 from .config import DEFAULT_CONFIG, PROJECT_ROOT, ConfigError, Settings, load_settings
 from .engine import TradingEngine
 from .market_data import SCENARIOS, build_scenario
 from .paper import run_paper
-from .postgres_storage import PostgresStorage, database_url_from_env
+from .postgres_storage import DB_URL_VARIABLE, PostgresStorage, database_url_from_env
 from .reporting import session_report
 from .scheduler import (
     ET,
@@ -127,6 +130,33 @@ def backtest(settings: Settings, args: argparse.Namespace) -> int:
     return 0
 
 
+def dashboard(settings: Settings, config: Path) -> int:
+    """Start the read-only page in its own process, on this computer only."""
+    if importlib.util.find_spec("streamlit") is None:
+        raise ConfigError('Streamlit is not installed; run: pip install -e ".[dashboard]"')
+    app = PROJECT_ROOT / "src" / "trading_bot" / "dashboard" / "app.py"
+    command = [
+        sys.executable, "-m", "streamlit", "run", str(app), "--server.address", "127.0.0.1",
+        "--", str(config.resolve()), settings.storage.backend,
+    ]
+    env = dashboard_environment(dict(os.environ), set(dotenv_values(PROJECT_ROOT / ".env")))
+    # From the project folder, so that .streamlit/config.toml applies.
+    process = subprocess.Popen(command, cwd=PROJECT_ROOT, env=env)
+    while True:
+        try:
+            return process.wait()
+        except KeyboardInterrupt:
+            pass  # Ctrl+C reaches Streamlit too; wait for it to finish
+
+
+def dashboard_environment(env: dict[str, str], secret_names: set[str]) -> dict[str, str]:
+    """The page needs the database only, so it is not given any other key."""
+    hidden = {n for n in secret_names if n} | {n for n in env if n.endswith(("_KEY", "_TOKEN"))}
+    return {k: v for k, v in env.items() if k not in hidden or k == DB_URL_VARIABLE} | {
+        "PYTHONUTF8": "1"
+    }
+
+
 def show_session(settings: Settings) -> int:
     now = SystemClock().now()
     today = now.astimezone(ET).date()
@@ -181,6 +211,7 @@ def _parser() -> argparse.ArgumentParser:
                       default="develop")
     test.add_argument("--group", choices=("watchlist", "sectors"), default="watchlist")
     test.add_argument("--final-exam", action="store_true", help="confirm the one-time final test")
+    commands.add_parser("dashboard", help="open the read-only page in your browser")
     kill = commands.add_parser("kill-switch", help="block or allow new entries")
     kill.add_argument("action", choices=("on", "off", "status"))
     return parser
@@ -215,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
             return show_session(settings)
         if args.command == "kill-switch":
             return kill_switch(settings.storage.kill_switch_path, args.action)
+        if args.command == "dashboard":
+            return dashboard(settings, args.config)
         if args.command == "backtest":
             return backtest(settings, args)
         _setup_logging(settings.storage.sqlite_path.parent)
