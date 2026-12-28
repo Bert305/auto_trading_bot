@@ -127,3 +127,16 @@ def test_crash_after_a_lost_reply_is_cleaned_up(run):
 
     fake.submit_order = lose_reply
     run(fake, expect=ConnectionError)
+
+
+@pytest.mark.parametrize(("method", "calls"), [("GET", 3), ("POST", 1), ("DELETE", 1)])
+def test_only_reads_are_repeated_after_a_server_error(method, calls):
+    replies = iter([500, 500, 200])
+    seen = []
+
+    def send(method, url, **options):
+        seen.append(method)
+        return NS(status_code=next(replies))
+
+    probe.patient(send, wait=0)(method, "url")
+    assert len(seen) == calls

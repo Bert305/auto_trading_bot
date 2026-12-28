@@ -12,7 +12,6 @@ own orders and sells what it bought.
 from __future__ import annotations
 
 import argparse
-import functools
 import os
 import sys
 import time
@@ -36,6 +35,7 @@ from alpaca.trading.requests import (
     StopOrderRequest,
 )
 from dotenv import load_dotenv
+from requests import RequestException
 
 from trading_bot.config import PAPER_ENDPOINT, PROJECT_ROOT, assert_paper_endpoint
 
@@ -49,6 +49,25 @@ class ProbeStopped(RuntimeError):
     """The experiment cannot safely continue. Cleanup still runs."""
 
 
+def patient(send, wait: float = 2.0):
+    """Repeat a READ after a server error or dropped connection. Never an order."""
+
+    def request(method, url, **options):
+        for attempts_left in (3, 2, 1, 0):
+            retry = method.upper() == "GET" and attempts_left
+            try:
+                response = send(method, url, timeout=15, **options)
+            except RequestException:
+                if not retry:
+                    raise
+            else:
+                if response.status_code < 500 or not retry:
+                    return response
+            time.sleep(wait)
+
+    return request
+
+
 def connect() -> tuple[TradingClient, StockHistoricalDataClient]:
     load_dotenv(PROJECT_ROOT / ".env")
     key, secret = os.environ.get("ALPACA_API_KEY"), os.environ.get("ALPACA_SECRET_KEY")
@@ -60,7 +79,7 @@ def connect() -> tuple[TradingClient, StockHistoricalDataClient]:
     for client in (trading, data):
         # The SDK sets no timeout, and it resends requests (orders too) after a 504.
         client._retry = 0
-        client._session.request = functools.partial(client._session.request, timeout=15)
+        client._session.request = patient(client._session.request)
     return trading, data
 
 
@@ -154,7 +173,12 @@ class Probe:
         try:
             self.experiment()
         finally:
-            self.clean_up()
+            try:
+                self.clean_up()
+            except Exception:
+                self.say(f"  ACTION NEEDED: cleanup failed. {self.symbol} may still be held; "
+                         "check the paper dashboard and close it there.")
+                raise
 
     def experiment(self) -> None:
         price = self.last_price()

@@ -1,7 +1,7 @@
 # Experimental test values only. NOT financial recommendations.
 # Percentages are fractions: "0.05" means 5%. Quote decimals to keep them exact.
 
-mode: dry_run            # or paper (Alpaca paper account); there is no live mode
+mode: paper            # or paper (Alpaca paper account); there is no live mode
 
 broker:
   # Validated at startup. Any other endpoint is refused.
