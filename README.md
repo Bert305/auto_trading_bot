@@ -2,7 +2,7 @@
 
 A local, **paper-only** trading research project built around a hypothetical $200 portfolio. It is an engineering exercise. Nothing here is investment advice or evidence of profitability.
 
-**Status: Phase 2, awaiting its first paper session.** The engine runs on your computer and saves its records to Supabase. It can trade made-up prices with a mock broker, or real prices in an Alpaca **paper** account. There is no live-trading mode.
+**Status: Phase 2, first paper session completed.** The engine runs on your computer and saves its records to Supabase. It can trade made-up prices with a mock broker, or real prices in an Alpaca **paper** account. There is no live-trading mode.
 
 ## Quick start
 
@@ -105,6 +105,7 @@ Run each as `python -m trading_bot <command>`.
 | `simulate --scenario end-of-day` | A position that is sold 10 minutes before the close |
 | `simulate --date 2026-11-27` | Any date in 2026-2027; this one closes early |
 | `paper --allow-paper-orders` | Trades today's session in your Alpaca paper account (see below) |
+| `backtest download` / `backtest run` | Replays past prices (see Backtesting) |
 | `kill-switch on` / `off` / `status` | Blocks new entries, including in simulations |
 
 The default `demo` scenario shows a trailing-stop exit, a crash that fires a broker-held stop and trips the $5 daily loss threshold, and a later entry being refused because of it.
@@ -134,6 +135,7 @@ The engine runs a full pass after every completed 5-minute bar. In paper mode it
 | `storage.py` | Storage interface, the queries both databases share, and SQLite |
 | `postgres_storage.py` | Supabase connection, transactions and security checks |
 | `engine.py` | Runs the steps in order and keeps every position protected |
+| `backtest/` | Historical data, replay, comparisons and the fixed test rules |
 | `reporting.py`, `main.py` | End-of-session report and command line |
 | `models.py` | Shared data types |
 
@@ -184,6 +186,45 @@ Many days will have no trades. The strategy needs a 5% dip within about 100 minu
 | It is 10 minutes before the close | Everything is sold, because Alpaca's fractional stops last only one day |
 | Something is still held after the close | It is reported, and gets a new stop at the next open |
 
+## Backtesting
+
+A backtest replays past days through the same engine that trades the paper account. It places no orders and never touches Supabase.
+
+```powershell
+.\.venv\Scripts\python.exe -m trading_bot backtest download --period develop
+.\.venv\Scripts\python.exe -m trading_bot backtest run --period develop --group watchlist
+.\.venv\Scripts\python.exe -m trading_bot backtest run --period develop --group sectors
+```
+
+`backtest rotation` tests a second idea, monthly sector rotation, on daily prices. It exists only as a backtest; the bot does not trade it.
+
+| Strategy | Result |
+|---|---|
+| Dip-and-recovery (what the bot trades), 2016-2021 | FAIL: lost money, and random entries did better |
+| Monthly sector rotation, 2016-2021 | FAIL: made money with smaller drops, but its picks were no better than random ones |
+| Monthly sector rotation, 2000-2015 (same rule, one run) | FAIL: same pattern; beat 51.8% of random picks and needed 95%. Dropped |
+
+Known data problem: Alpaca's dividend-adjusted prices leave out some payouts, most importantly XLF's $4.44 per share on 2016-09-19, so `backtest rotation --period develop` gives slightly wrong results. The verdict above comes from Tiingo's prices, which include them. `backtest download --period earlier` saves Tiingo's prices for 1998-2021 and compares the two sources. It needs a free `TIINGO_API_TOKEN` in `.env`; the data is for personal use and must not be shared.
+
+Prices are saved in `data/history`, and reports in `data/backtests`. Both are gitignored.
+
+| Period | Years | Use |
+|---|---|---|
+| `develop` | 2016-2021 | Explore and adjust settings |
+| `validate` | 2022-2024 | Check that changes hold up |
+| `final` | 2025-2026 | One attempt, with `--final-exam` |
+
+Each report runs at 5 and 15 basis points of slippage per side, adds sale fees, and compares the result with random entries that use the same exits and with buying and holding. The pass marks are fixed in `backtest/plan.py`. Do not change them after seeing results.
+
+A second, separately written version of the exit rules recomputes every trade the engine made, and the run stops if the two disagree.
+
+**Limits**
+
+- The `watchlist` group is biased: those symbols were chosen in December 2026, and several are known past winners. The `sectors` group was chosen by rule instead.
+- Inside a 5-minute bar, the order of the high and low is unknown.
+- Backtests use prices from all US exchanges. The live bot sees only IEX, so some signals would differ.
+- Past results do not predict future ones.
+
 ## Safety rules worth knowing
 
 - **Daily loss baseline.** It is the previous session's closing equity, so overnight gaps count. A restart cannot reset it, and the lock lasts all session. It blocks new entries; it does not cap the loss.
@@ -197,12 +238,12 @@ Many days will have no trades. The strategy needs a 5% dip within about 100 minu
 
 ## Known limits and untested assumptions
 
-- The order code has been tested against a fake Alpaca server, not with real paper orders. The probe in step 3 checks the main assumptions, but not that stops expire at the close.
+- The probe confirmed how Alpaca handles fractional stops, but the bot itself has not yet made a real paper trade. That unfilled stops expire at the close is also unconfirmed.
 - Stops trigger on trades across all exchanges, while the bot sees only IEX prices. A stop can fire at a price the bot never saw.
 - Paper fills ignore market impact, latency and fees, so real results would differ.
 - The lock against running two sessions covers one computer only.
 - The offline calendar used by `simulate` covers 2026-2027. Paper mode uses Alpaca's calendar and clock.
-- pandas and NumPy arrive with `alpaca-py`; the bot itself uses exact decimal arithmetic.
+- The bot itself uses exact decimal arithmetic. pandas is used only to load backtest files.
 
 ## Database security
 
@@ -247,7 +288,22 @@ docker stop trading-bot-test-db
 - [x] Broker-held stops, trailing exits and end-of-day sale
 - [x] Real-time loop with explicit opt-in
 - [x] Run `002_protective_orders.sql` in Supabase
-- [ ] Run the order probe during market hours and review the results
+- [x] Run the order probe during market hours and review the results
 - [x] Choose a watchlist
-- [ ] Complete a first supervised paper session, and compare Alpaca's dashboard with the report
-- [ ] Confirm that an unfilled day stop shows as expired after the close
+- [x] Complete a first supervised paper session, and compare Alpaca's dashboard with the report
+- [x] Day stops end at the close: Alpaca showed a 4:00 PM expiry on every test order (not yet watched on an unfilled stop)
+
+## Phase 3 checklist
+
+- [x] Price history downloader and data checks
+- [x] Replay through the real engine, with slippage and fees
+- [x] Report with random-entry and buy-and-hold comparisons
+- [x] Run the 2016-2021 period and review it together: dip-and-recovery FAILED
+- [x] Decide what to try next: a slower idea, monthly sector rotation
+- [x] Test sector rotation on 2016-2021: FAILED
+- [x] Get 1999-2015 prices and compare the source with Alpaca: found payouts missing from Alpaca's data
+- [x] Run sector rotation once on 1999-2015 prices: FAILED, idea dropped
+- [ ] Recheck trades with 1-minute bars, and compare IEX with full-market signals
+- [ ] Run the 2022-2024 period to see whether the results hold up
+- [ ] Run the 2025-2026 final exam, once
+- [ ] Decide whether the strategy continues, changes or stops

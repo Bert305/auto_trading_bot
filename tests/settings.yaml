@@ -1,0 +1,50 @@
+# Settings used by the tests, so that editing config/settings.yaml cannot break them.
+# Experimental test values only. NOT financial recommendations.
+# Percentages are fractions: "0.05" means 5%. Quote decimals to keep them exact.
+
+mode: dry_run            # or paper (Alpaca paper account); there is no live mode
+
+broker:
+  # Validated at startup. Any other endpoint is refused.
+  endpoint: https://paper-api.alpaca.markets
+  mock_slippage_bps: "2"     # mock fills are this much worse than the bar open
+
+# Fictional symbols used only by the offline simulator.
+watchlist: [DEMO1, DEMO2, DEMO3]
+
+strategy:
+  id: dip-recovery-v1
+  bar_minutes: 5
+  lookback_bars: 20          # rolling high = highest high of the PRIOR 20 bars
+  dip_pct: "0.05"
+  recovery_pct: "0.02"
+  episode_expiry_bars: 24    # give up on a dip after this many bars
+  ma_filter_bars: 0          # 0 disables; N requires close >= N-bar average
+  stop_loss_pct: "0.02"
+  trailing_stop_pct: "0.03"
+
+risk:
+  initial_allocation: "200"
+  max_position: "50"
+  max_open_positions: 3
+  min_cash_reserve: "50"
+  daily_loss_limit: "5"
+  max_entries_per_day: 3
+  no_entry_last_minutes: 15
+  max_bar_age_seconds: 390   # one 5-minute bar plus 90 seconds
+  entry_limit_buffer_pct: "0.002"  # buy limit = last close + 0.2%
+  entry_order_ttl_minutes: 10      # cancel unfilled entries after this
+  min_order_notional: "1"
+  flatten_minutes_before_close: 10 # sell everything this early; 0 holds overnight
+  settlement_days: 1         # T+1: sale proceeds are not reusable until then
+
+storage:
+  backend: supabase          # or sqlite for offline use; never switches by itself
+  sqlite_path: data/trading_bot.db   # used only by the sqlite backend
+  store_market_bars: false
+  kill_switch_path: data/KILL_SWITCH
+
+paper:
+  watchlist: []              # your choice of real symbols, for example [ABC, XYZ]
+  poll_seconds: 5            # how often orders and stops are checked
+  bar_delay_seconds: 10      # wait after each bar closes for its data to arrive

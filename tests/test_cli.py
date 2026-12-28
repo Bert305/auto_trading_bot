@@ -4,14 +4,14 @@ from pathlib import Path
 
 import pytest
 import yaml
+from conftest import TEST_CONFIG
 
 from trading_bot import main as cli
-from trading_bot.config import DEFAULT_CONFIG
 
 
 @pytest.fixture
 def config(tmp_path):
-    raw = yaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    raw = yaml.safe_load(TEST_CONFIG.read_text(encoding="utf-8"))
     raw["storage"]["backend"] = "sqlite"
     raw["storage"]["sqlite_path"] = str(tmp_path / "bot.db")
     raw["storage"]["kill_switch_path"] = str(tmp_path / "KILL")

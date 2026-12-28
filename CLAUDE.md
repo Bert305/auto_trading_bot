@@ -12,7 +12,7 @@ The initial goal is to test a hypothetical $200 stock portfolio using Alpaca pap
 - Supabase/PostgreSQL for persistent records, through psycopg; SQLite for tests and offline development
 - LangChain for later AI research orchestration
 - Ollama for optional local inference; Claude API as an optional paid alternative
-- Backtrader for later historical testing
+- Backtesting through the bot's own engine (`trading_bot/backtest/`). The user approved this instead of Backtrader, so the tested code is the traded code
 - Streamlit for a later read-only dashboard
 - pytest, Python logging, python-dotenv and GitHub
 - Docker optional; no AWS EC2 or other cloud compute required
@@ -105,6 +105,7 @@ agentic-ai-trading-platform/
     models.py
     alpaca_broker.py        # Alpaca paper adapter
     paper.py                # real-time paper session
+    backtest/               # history, replay, comparisons, fixed test rules
     reporting.py
     agents/                 # later
   scripts/
@@ -119,7 +120,13 @@ agentic-ai-trading-platform/
 Use a clean module layout and provide an executable entry point. Do not commit .env, API keys, local databases or logs. Include an .env.example with placeholder names only, such as ALPACA_API_KEY, ALPACA_SECRET_KEY, SUPABASE_DB_URL and optional LLM configuration. Do not print secrets. Use least-privilege credentials.
 
 ## 9. Development phases
-Status: Phase 1 is complete. Phase 2 is built and tested against a fake Alpaca server; the order probe and first supervised paper session are still to do.
+Status: Phases 1 and 2 are complete; the order probe and first paper session succeeded on 2026-12-28. Phase 3 is in progress.
+
+Backtest rules: tune settings on `develop` (2016-2021) only. Do not download, run or inspect `validate` or `final` without the user's go-ahead, and run `final` once. Never change `backtest/plan.py` pass marks, periods or groups in response to results. Report failures plainly.
+
+Backtest results so far: dip-and-recovery failed on 2016-2021; monthly sector rotation failed on 2016-2021 and 2000-2015 and is dropped. Do not retune it or pick one of its neighbor settings. Neither has been run on `validate` or `final`.
+
+Price sources: the user approved Tiingo (free plan, personal use, never share or commit the data) for historical research. Alpaca's dividend-adjusted prices lack some payouts, such as XLF on 2016-09-19; do not use them for strategies that hold overnight.
 
 1. MVP scaffold: config validation, timezone-aware session scheduling, mock market data, mock broker, deterministic strategy, virtual portfolio, risk controls, local persistence, CLI, logging and unit tests.
 2. Alpaca paper integration: verify SDK, market data entitlement, order support, reconciliation, persistent idempotency, paper-only enforcement, calendar and clock integration. (Supabase migration and adapter: done.)

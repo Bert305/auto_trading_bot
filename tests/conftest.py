@@ -26,6 +26,7 @@ from trading_bot.scheduler import SimulatedClock, StaticNyseCalendar, adjacent_s
 from trading_bot.postgres_storage import PostgresStorage
 from trading_bot.storage import SQLiteStorage
 
+TEST_CONFIG = PROJECT_ROOT / "tests" / "settings.yaml"
 FIVE = timedelta(minutes=5)
 DAY = date(2026, 6, 16)
 # Buy signal on session bar index 4 (09:55); its order fills on the next bar.
@@ -104,7 +105,7 @@ def open_storage(request, tmp_path):
 
 @pytest.fixture
 def settings(tmp_path):
-    base = load_settings()
+    base = load_settings(TEST_CONFIG)
     return replace(
         base,
         storage=replace(base.storage, sqlite_path=tmp_path / "t.db",
