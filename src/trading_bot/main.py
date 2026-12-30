@@ -130,6 +130,22 @@ def backtest(settings: Settings, args: argparse.Namespace) -> int:
     return 0
 
 
+def research(settings: Settings, preview: bool) -> int:
+    from .agents import research as notes
+    from .agents.news import NewsError
+
+    try:
+        if preview:
+            print(notes.preview(settings))
+        else:
+            with notes.only_one_run():
+                print(notes.run(settings))
+    except NewsError as exc:
+        print(f"News problem: {exc}", file=sys.stderr)
+        return 5
+    return 0
+
+
 def dashboard(settings: Settings, config: Path) -> int:
     """Start the read-only page in its own process, on this computer only."""
     if importlib.util.find_spec("streamlit") is None:
@@ -212,6 +228,9 @@ def _parser() -> argparse.ArgumentParser:
     test.add_argument("--group", choices=("watchlist", "sectors"), default="watchlist")
     test.add_argument("--final-exam", action="store_true", help="confirm the one-time final test")
     commands.add_parser("dashboard", help="open the read-only page in your browser")
+    notes = commands.add_parser("research", help="AI notes on watchlist news; cannot trade")
+    notes.add_argument("--preview", action="store_true",
+                       help="show what would be sent and its highest cost, without calling the AI")
     kill = commands.add_parser("kill-switch", help="block or allow new entries")
     kill.add_argument("action", choices=("on", "off", "status"))
     return parser
@@ -248,6 +267,8 @@ def main(argv: list[str] | None = None) -> int:
             return kill_switch(settings.storage.kill_switch_path, args.action)
         if args.command == "dashboard":
             return dashboard(settings, args.config)
+        if args.command == "research":
+            return research(settings, args.preview)
         if args.command == "backtest":
             return backtest(settings, args)
         _setup_logging(settings.storage.sqlite_path.parent)

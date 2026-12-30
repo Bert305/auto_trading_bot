@@ -108,7 +108,7 @@ agentic-ai-trading-platform/
     backtest/               # history, replay, comparisons, fixed test rules
     reporting.py
     dashboard/              # read-only Streamlit page: data.py loads, app.py displays
-    agents/                 # later
+    agents/                 # optional AI news notes; cannot trade
   scripts/
     probe_alpaca.py         # places paper orders only with --place-orders
   migrations/
@@ -121,9 +121,11 @@ agentic-ai-trading-platform/
 Use a clean module layout and provide an executable entry point. Do not commit .env, API keys, local databases or logs. Include an .env.example with placeholder names only, such as ALPACA_API_KEY, ALPACA_SECRET_KEY, SUPABASE_DB_URL and optional LLM configuration. Do not print secrets. Use least-privilege credentials.
 
 ## 9. Development phases
-Status: Phases 1 and 2 are complete; the order probe and first paper session succeeded on 2026-12-28. Phase 3 is paused: both ideas failed, and the user left research decisions to Claude, who chose to pause new strategy ideas and keep 2022-2026 unseen. Phase 5 (dashboard) was built before Phase 4. Phase 6 (reliability review) is done offline and awaits a paper session.
+Status: Phases 1 and 2 are complete; the order probe and first paper session succeeded on 2026-12-28. Phase 3 is paused: both ideas failed, and the user left research decisions to Claude, who chose to pause new strategy ideas and keep 2022-2026 unseen. Phase 5 (dashboard) was built before Phase 4. Phase 6 (reliability review) is done offline and awaits a paper session. Phase 4 (AI notes on news) is built and tested with fake models; the user chose Claude Opus 5.6 on 2026-12-30.
 
-Dashboard rules: it stays read-only (`read_only=True` storage), bound to 127.0.0.1, and gets no broker or AI keys. Never add a control that trades, cancels or changes settings.
+AI rules: `agents/` never imports the broker, engine or storage, and no trading code imports `agents/` or reads `data/research/` (`tests/test_research.py` enforces the imports). The model gets no tools, and its output has no buy or sell field. Show its text as plain text, never Markdown. Every call goes through the limits in `agents/model.py`. Do not make a paid call, or raise a limit, without the user's approval.
+
+Dashboard rules: it stays read-only (`read_only=True` storage), bound to 127.0.0.1, and gets no broker or AI keys. Never add a control that trades, cancels or changes settings. The user asked for its one button, Run research (`dashboard/actions.py`): a fixed command in a separate process that reads its own keys.
 
 Backtest rules: tune settings on `develop` (2016-2021) only. Do not download, run or inspect `validate` or `final` without the user's go-ahead, and run `final` once. Never change `backtest/plan.py` pass marks, periods or groups in response to results. Report failures plainly.
 

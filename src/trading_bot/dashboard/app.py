@@ -1,6 +1,7 @@
 """The dashboard page. Start it with `python -m trading_bot dashboard`.
 
-It only displays what data.py loads. Do not add buttons that change anything.
+It displays what data.py loads. Its only button writes AI notes (actions.py). Do not
+add controls that trade, cancel or change settings.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import pandas as pd
 import streamlit as st
 
 from trading_bot.config import DEFAULT_CONFIG, ConfigError, Settings, load_settings
-from trading_bot.dashboard import data
+from trading_bot.dashboard import actions, data
 from trading_bot.portfolio import LedgerError
 from trading_bot.scheduler import ET, SystemClock
 from trading_bot.storage import StorageError
@@ -88,8 +89,8 @@ def _page(settings: Settings, title: str, ledger_id: str) -> None:
     except LedgerError as exc:
         st.error(f"The saved fills do not add up: {exc}")
         view = None
-    names = ["Overview", "Trades", "Sessions and risk", "Backtests", "Costs"]
-    overview, trades, sessions, backtests, costs = st.tabs(names)
+    names = ["Overview", "Trades", "Sessions and risk", "Backtests", "Costs", "AI notes"]
+    overview, trades, sessions, backtests, costs, notes = st.tabs(names)
     if view:
         with overview:
             _overview(settings, view, live=ledger_id == data.paper_ledger(settings))
@@ -101,6 +102,8 @@ def _page(settings: Settings, title: str, ledger_id: str) -> None:
             _costs(settings, view)
     with backtests:
         _backtests()
+    with notes:
+        _notes(settings)
 
 
 def _overview(settings: Settings, view: data.LedgerView, live: bool) -> None:
@@ -226,6 +229,46 @@ def _backtests() -> None:
                    "added up as each trade finished.")
     with st.expander("Full report"):
         st.code(report.text, language=None)
+
+
+def _notes(settings: Settings) -> None:
+    ai = settings.research
+    if st.button("Run research", icon=":material/article:", disabled=ai.provider == "none",
+                 help="Reads recent news and writes new notes. It cannot trade."):
+        with st.spinner("Reading the news and writing notes. This can take a few minutes."):
+            config = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_CONFIG
+            # Kept in the session, because a page refresh may follow at once.
+            st.session_state.research = actions.run_research(config)
+    if ai.provider == "anthropic":
+        st.caption(f"Each run can cost money ({ai.model}). Limits: {ai.max_calls_per_day} AI calls "
+                   f"a day and \\${ai.monthly_cost_limit} a month. News it has already read is free.")
+    if "research" in st.session_state:
+        worked, message = st.session_state.research
+        st.text(message if worked else f"Not finished: {message}")
+    report = data.research_notes(data.RESEARCH)
+    if report is None:
+        st.info("No AI notes yet. They are optional: see the AI notes section of README.md.")
+        return
+    created = datetime.fromisoformat(report["created_at"])
+    st.caption(f"Written by an AI ({report['provider']}, {report['model']}) from news read "
+               f"{_when(created)} ET. It can be wrong. This is not advice, and the bot ignores it.")
+    # Everything below comes from outside, so it is never rendered as Markdown.
+    for result in report["symbols"]:
+        with st.container(border=True):
+            st.subheader(result["symbol"])
+            st.text(f"News tone: {result['tone']}" if result["tone"] else
+                    result["status"].capitalize())
+            titles = {a["id"]: a["headline"] for a in result["articles"]}
+            for point in result["points"]:
+                st.text(f"\u2022 {point['text']}")
+                st.text("   From: " + "; ".join(titles.get(i, "?") for i in point["articles"]))
+            if result["removed"]:
+                st.caption(f"{result['removed']} point(s) removed because they failed the checks.")
+            _table([{
+                "Published (ET)": _when(datetime.fromisoformat(a["published"])),
+                "Headline": a["headline"], "Source": a["source"],
+                "Used": "No: contains text aimed at an AI" if a["held_back"] else "Yes",
+            } for a in result["articles"]], "")
 
 
 def _costs(settings: Settings, view: data.LedgerView) -> None:

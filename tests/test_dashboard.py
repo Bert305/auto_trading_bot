@@ -1,3 +1,5 @@
+import json
+import subprocess
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -7,7 +9,7 @@ import pytest
 
 from conftest import DIP
 from trading_bot.config import PROJECT_ROOT
-from trading_bot.dashboard import data
+from trading_bot.dashboard import actions, data
 from trading_bot.main import dashboard_environment
 from trading_bot.postgres_storage import PostgresStorage
 from trading_bot.storage import SQLiteStorage, StorageError
@@ -129,7 +131,18 @@ def test_the_page_renders(settings, monkeypatch, tmp_path):
     config.write_text(yaml.safe_dump(raw), encoding="utf-8")
     monkeypatch.setattr("sys.argv", [APP, str(config), "sqlite"])
 
+    monkeypatch.setattr(data, "RESEARCH", tmp_path)
+    (tmp_path / "2026-12-30.json").write_text(json.dumps({
+        "created_at": "2026-12-30T14:00:00+00:00", "provider": "ollama", "model": "m",
+        "symbols": [{"symbol": "NVDA", "status": "ok", "tone": "mixed", "removed": 1,
+                     "points": [{"text": "[click](http://bad) **fact**", "articles": ["9"]}],
+                     "articles": [{"id": "9", "headline": "Title", "source": "feed",
+                                   "published": "2026-12-30T13:00:00+00:00",
+                                   "held_back": False}]}]}), encoding="utf-8")
+
     page = AppTest.from_file(APP, default_timeout=30).run()
+    assert any("[click](http://bad) **fact**" in t.value for t in page.text)  # not Markdown
+    assert not any("bad" in m.value for m in page.markdown)
     assert not page.exception and "no local database" in page.error[0].value
 
     assert main(["--config", str(config), "simulate"]) == 0
@@ -139,4 +152,44 @@ def test_the_page_renders(settings, monkeypatch, tmp_path):
     page.sidebar.radio[0].set_value("Simulated run").run()
     assert not page.exception and not page.error
     assert page.title[0].value == "Simulated run" and page.metric[0].value != "$200.00"
-    assert not page.button  # nothing on the page can change anything
+
+    # The only button writes AI notes. It is off without a provider.
+    (button,) = page.button
+    assert button.label == "Run research" and button.disabled
+    raw["research"] |= {"provider": "ollama", "model": "m"}
+    config.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    ran = []
+    monkeypatch.setattr(actions, "run_research", lambda c: ran.append(c) or (True, "Cost: $0"))
+    page = AppTest.from_file(APP, default_timeout=30).run()
+    assert not ran  # opening the page never starts it
+    page.button[0].click().run()
+    assert ran == [config] and not page.exception
+    assert "Cost: $0" in [t.value for t in page.text]
+    page.run()
+    assert len(ran) == 1  # refreshing does not repeat it
+
+
+def test_the_research_button_starts_one_fixed_command(monkeypatch, tmp_path):
+    seen = []
+
+    def run(command, **options):
+        seen.append((command, options))
+        return subprocess.CompletedProcess(command, code, "notes\nCost: $0.01\n", error)
+
+    monkeypatch.setattr(actions.subprocess, "run", run)
+    code, error = 0, ""
+    assert actions.run_research(tmp_path / "s.yaml") == (True, "Cost: $0.01")
+    command, options = seen[0]
+    assert command[1:4] == ["-m", "trading_bot", "--config"] and command[5:] == ["research"]
+    assert "env" not in options and not options.get("shell")
+    code, error = 2, "Cannot start: no key"
+    assert actions.run_research(tmp_path) == (False, "Cannot start: no key")
+    code, error = 1, "Traceback secret"
+    assert "secret" not in actions.run_research(tmp_path)[1]
+
+
+def test_the_research_button_reports_a_real_refusal():
+    from conftest import TEST_CONFIG
+
+    worked, message = actions.run_research(TEST_CONFIG)  # its provider is none
+    assert not worked and "provider is none" in message

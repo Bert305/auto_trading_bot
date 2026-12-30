@@ -51,3 +51,10 @@ paper:
 
 dashboard:
   monthly_service_cost: "0"  # what you really pay per month (Supabase, Alpaca, AI), in dollars
+
+research:                    # AI news notes; the bot never reads them
+  provider: none             # none, ollama (free, on this computer) or anthropic (paid)
+  model: ""
+  max_articles_per_symbol: 10
+  max_calls_per_day: 20
+  monthly_cost_limit: "1.00" # dollars; a call that could pass this is not made

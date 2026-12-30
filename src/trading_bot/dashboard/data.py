@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import re
 from collections.abc import Sequence
 from contextlib import closing
@@ -10,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 from ..backtest import plan
 from ..config import PROJECT_ROOT, Settings
@@ -20,6 +22,7 @@ from ..scheduler import ET, StaticNyseCalendar, settlement_date
 from ..storage import DailyRecord, RiskEvent, RunRecord, SQLiteStorage, SqlStorage
 
 BACKTESTS = PROJECT_ROOT / "data" / "backtests"
+RESEARCH = PROJECT_ROOT / "data" / "research"
 ROW_LIMIT = 500
 QUIET_AFTER = timedelta(minutes=15)  # the bot saves after every 5-minute bar
 
@@ -261,6 +264,18 @@ def _title(stem: str) -> str:
     if dates is None or test not in TESTS:
         return stem
     return f"{TESTS[test]}, prices from {dates[0].year} to {dates[1].year}"
+
+
+def research_notes(folder: Path) -> dict[str, Any] | None:
+    """The newest saved AI notes, or None. Their text is untrusted: show it as plain text."""
+    files = sorted(folder.glob("????-??-??.json"))
+    if not files:
+        return None
+    try:
+        report: dict[str, Any] = json.loads(files[-1].read_text(encoding="utf-8"))
+        return report
+    except (OSError, ValueError):
+        return None
 
 
 def trade_curve(path: Path) -> list[tuple[datetime, float]]:

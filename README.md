@@ -107,6 +107,7 @@ Run each as `python -m trading_bot <command>`.
 | `paper --allow-paper-orders` | Trades today's session in your Alpaca paper account (see below) |
 | `backtest download` / `backtest run` | Replays past prices (see Backtesting) |
 | `dashboard` | Opens the read-only page (see Dashboard) |
+| `research --preview` / `research` | Optional AI notes on watchlist news (see AI notes) |
 | `kill-switch on` / `off` / `status` | Blocks new entries, including in simulations |
 
 The default `demo` scenario shows a trailing-stop exit, a crash that fires a broker-held stop and trips the $5 daily loss threshold, and a later entry being refused because of it.
@@ -137,6 +138,7 @@ The engine runs a full pass after every completed 5-minute bar. In paper mode it
 | `postgres_storage.py` | Supabase connection, transactions and security checks |
 | `engine.py` | Runs the steps in order and keeps every position protected |
 | `dashboard/` | The read-only page: `data.py` loads and calculates, `app.py` displays |
+| `agents/` | Optional AI news notes: `news.py` reads, `model.py` asks within limits, `research.py` checks and saves |
 | `backtest/` | Historical data, replay, comparisons and the fixed test rules |
 | `reporting.py`, `main.py` | End-of-session report and command line |
 | `models.py` | Shared data types |
@@ -199,10 +201,35 @@ A local page showing the paper account, simulated runs, trades, risk events, bac
 
 It opens at http://127.0.0.1:8501 and rereads the database every minute. Press Ctrl+C in the terminal to stop it. It can run in a second terminal while the bot trades.
 
-- It cannot trade or change anything. Its database connection is read-only, so PostgreSQL refuses any write, and the process is not given the Alpaca, Tiingo or AI keys.
+- It cannot trade or change settings. Its only button, **Run research**, writes AI notes in a separate process. Its database connection is read-only, so PostgreSQL refuses any write, and the process is not given the Alpaca, Tiingo or AI keys.
 - Only this computer can open it. There is no login, so do not put it on the internet or change the address.
 - Prices are the ones the bot last saved, not live quotes.
 - Fees and slippage on the Costs tab are estimates and are not subtracted from the results.
+
+## AI notes (optional)
+
+`research` reads recent news about your watchlist and has an AI write short notes for you. The bot never reads the notes, and they cannot create, change or stop an order.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[research]"
+.\.venv\Scripts\python.exe -m trading_bot research --preview   # free: shows the news and the highest cost
+.\.venv\Scripts\python.exe -m trading_bot research             # writes the notes
+```
+
+You can also press **Run research** on the dashboard's AI notes tab, where the notes appear. The limits below apply either way. It is off until you choose a provider under `research` in `config/settings.yaml`:
+
+| `provider` | `model` | Cost | Needs |
+|---|---|---|---|
+| `ollama` | a small model, such as `llama3.2:3b` | Free; runs on this computer, slowly | Ollama installed, then `ollama pull <model>` |
+| `anthropic` | `claude-haiku-5-5`, `claude-sonnet-5-6` or `claude-opus-5-6` | Paid per use | `ANTHROPIC_API_KEY` in `.env` |
+
+How it is kept safe:
+
+- The AI only receives a symbol, headlines and summaries. It gets no tools, keys, positions or orders. With `anthropic`, that text is sent to Anthropic; with `ollama`, it stays on this computer.
+- News is untrusted. Articles with obvious instructions to an AI are held back. This will not catch every trick, so the main protection is that the AI has nothing to misuse.
+- A point is removed if it cites no article or an unknown one, contains a link, or has a number that is not in the articles it cites. A wrong statement can still pass, so read the headline too.
+- Each AI call is checked against `max_calls_per_day` and `monthly_cost_limit` first, using its highest possible cost. Days and months are counted in UTC. The limits rely on `data/research/usage.jsonl` and on prices saved in `agents/model.py`, so also set a spending limit in your Anthropic account.
+- The same articles are not paid for twice: answers are saved in `data/research/cache`.
 
 ## Backtesting
 
@@ -321,6 +348,15 @@ Reliability review. Everything here runs offline in `tests/test_reliability.py` 
 - [x] Unexpected errors: recorded as "Failed", with open positions named in the terminal
 - [x] Early closes, partly filled sales and stops, dead price feed, kill switch, duplicate orders, overnight positions
 - [ ] Run a paper session on the updated bot
+
+## Phase 4 checklist
+
+- [x] News reader, AI notes, limits, saved answers and checks
+- [x] Tests that the AI code and the trading code never import each other
+- [x] Dashboard tab
+- [x] Choose Ollama or Claude (Claude Opus 5.6)
+- [x] Add `ANTHROPIC_API_KEY` to `.env`
+- [ ] Write the first real notes and compare them with the articles
 
 ## Phase 5 checklist
 

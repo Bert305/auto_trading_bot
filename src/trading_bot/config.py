@@ -82,6 +82,15 @@ class DashboardConfig:
 
 
 @dataclass(frozen=True)
+class ResearchConfig:
+    provider: str
+    model: str
+    max_articles_per_symbol: int
+    max_calls_per_day: int
+    monthly_cost_limit: Decimal
+
+
+@dataclass(frozen=True)
 class Settings:
     mode: str
     broker: BrokerConfig
@@ -91,6 +100,7 @@ class Settings:
     storage: StorageConfig
     paper: PaperConfig
     dashboard: DashboardConfig
+    research: ResearchConfig
 
 
 def load_settings(path: Path = DEFAULT_CONFIG) -> Settings:
@@ -168,6 +178,13 @@ def _validate(s: Settings) -> None:
     require(0 <= s.paper.bar_delay_seconds <= 60, "paper.bar_delay_seconds must be 0 to 60")
 
     require(s.dashboard.monthly_service_cost >= 0, "monthly_service_cost must not be negative")
+    ai = s.research
+    require(ai.provider in ("none", "ollama", "anthropic"),
+            "research.provider must be none, ollama or anthropic")
+    require(ai.provider == "none" or bool(ai.model.strip()), "research.model must be set")
+    require(1 <= ai.max_articles_per_symbol <= 20, "max_articles_per_symbol must be 1 to 20")
+    require(1 <= ai.max_calls_per_day <= 100, "max_calls_per_day must be 1 to 100")
+    require(0 <= ai.monthly_cost_limit <= 20, "monthly_cost_limit must be 0 to 20 dollars")
     require(s.storage.backend in ("supabase", "sqlite"), "storage.backend must be supabase or sqlite")
 
     st = s.strategy

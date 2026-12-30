@@ -19,6 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dashboard = ["streamlit==1.69.0"]
+research = ["langchain-core==1.9.8", "langchain-ollama==1.2.0", "langchain-anthropic==1.9.3"]
 dev = ["pytest==9.2.0"]
 
 [project.scripts]
