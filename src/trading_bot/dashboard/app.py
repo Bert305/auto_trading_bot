@@ -193,7 +193,8 @@ def _sessions(view: data.LedgerView) -> None:
     } for e in view.events], "No risk events.")
     st.subheader("Bot runs")
     _table([{
-        "Started (ET)": _when(r.started_at), "Finished (ET)": _when(r.finished_at),
+        "Started (ET)": _when(r.started_at), "Finished (ET)": _when(r.finished_at) or (
+            "" if r.status == "RUNNING" else "Not recorded"),
         "Status": _words(r.status), "Mode": _words(r.mode),
     } for r in view.runs], "No runs yet.")
 

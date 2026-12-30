@@ -89,6 +89,7 @@ class Storage(Protocol):
 
     def start_run(self, run_id: str, mode: str, now: datetime) -> None: ...
     def finish_run(self, run_id: str, status: str, now: datetime) -> None: ...
+    def close_abandoned_runs(self) -> int: ...
     def save_bars(self, run_id: str, bars: Iterable[Bar]) -> None: ...
     def save_signal(self, run_id: str, signal: Signal, now: datetime) -> None: ...
     def insert_order(self, run_id: str, order: Order) -> None: ...
@@ -143,6 +144,15 @@ class SqlStorage(ABC):
             "UPDATE strategy_runs SET status = ?, finished_at = ? WHERE run_id = ?",
             (status, now, run_id),
         )
+
+    def close_abandoned_runs(self) -> int:
+        """Mark this ledger's unfinished runs. Their real end time is unknown, so it
+        stays empty. Call this before start_run."""
+        return self._run(
+            "UPDATE strategy_runs SET status = 'INTERRUPTED'"
+            " WHERE strategy_id = ? AND status = 'RUNNING'",
+            (self.strategy_id,),
+        ).rowcount
 
     def save_bars(self, run_id: str, bars: Iterable[Bar]) -> None:
         with self.transaction():

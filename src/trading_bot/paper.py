@@ -90,7 +90,9 @@ def run_loop(engine: TradingEngine, clock: Clock, sleep: Callable[[float], None]
                     engine.step()
                 else:
                     engine.tick()
-                if now >= session.close + delay:
+                # Wait for a lost database after the close too, or there is no report.
+                over = now >= session.close + delay
+                if over and (not engine.storage_down or now >= engine.plan.shutdown):
                     break
                 sleep(settings.poll_seconds)
             status = "COMPLETED"
@@ -103,7 +105,11 @@ def run_loop(engine: TradingEngine, clock: Clock, sleep: Callable[[float], None]
             pass
         engine.shutdown(status)
         print(session_report(engine))
-    except (StorageError, BrokerError):
+    except Exception as exc:
+        try:
+            engine.record_failure(exc)
+        except (StorageError, BrokerError):
+            pass  # the next start marks this run as interrupted
         held = ", ".join(f"{p.qty} {s}" for s, p in engine.ledger.positions.items())
         print(f"Session aborted. Last known open positions: {held or 'none'}. Stops already held by "
               "Alpaca stay active until today's close. Check the paper dashboard.", file=sys.stderr)

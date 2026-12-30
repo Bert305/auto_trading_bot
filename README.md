@@ -251,7 +251,7 @@ A second, separately written version of the exit rules recomputes every trade th
 - **The bot must be running** for the trailing stop and the end-of-day sale. If it stops, only Alpaca's fixed stop remains, and only until the close.
 - **Settlement.** Sale proceeds cannot be reused until the next session (T+1).
 - **Uncertain orders.** Each order's ID is saved before it is sent. If a submission times out, the bot asks the broker what happened and never resends it.
-- **Database outage.** Nothing can be recorded, so no order is sent. Stops already at Alpaca keep working. The bot keeps reconnecting and reloads its state; after 10 minutes without a database it stops.
+- **Database outage.** Nothing can be recorded, so no order is sent. Stops already at Alpaca keep working, but trailing stops and the end-of-day sale wait until the database is back. The bot cancels purchases that are still waiting, warns if a position has no stop, and keeps retrying until 30 minutes after the close. It logs the problem once, then every five minutes.
 - **Stopping early.** Ctrl+C cancels working purchases, makes sure positions have stops, keeps them, and prints the report.
 
 ## Known limits and untested assumptions
@@ -311,13 +311,24 @@ docker stop trading-bot-test-db
 - [x] Complete a first supervised paper session, and compare Alpaca's dashboard with the report
 - [x] Day stops end at the close: Alpaca showed a 4:00 PM expiry on every test order (not yet watched on an unfilled stop)
 
+## Phase 6 checklist
+
+Reliability review. Everything here runs offline in `tests/test_reliability.py` and the older tests; nothing is sent to Alpaca.
+
+- [x] Restarts: runs that never closed are marked "Interrupted" at the next start
+- [x] Database outage while holding a position: stop kept, nothing sold twice, end-of-day sale still made afterwards
+- [x] Whole network down, and connections that drop again while recovering
+- [x] Unexpected errors: recorded as "Failed", with open positions named in the terminal
+- [x] Early closes, partly filled sales and stops, dead price feed, kill switch, duplicate orders, overnight positions
+- [ ] Run a paper session on the updated bot
+
 ## Phase 5 checklist
 
 Done before Phase 4 (AI research, optional) because it is more useful now.
 
 - [x] Read-only database connection, checked against Supabase
 - [x] Page with portfolio, positions, signals, orders, fills, risk events, sessions, backtests and costs
-- [ ] Open it yourself and check it against a session report
+- [x] Open it yourself and check it against a session report (2026-12-29: matched)
 - [ ] Watch it during a live paper session
 
 ## Phase 3 checklist

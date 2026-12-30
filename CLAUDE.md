@@ -70,7 +70,7 @@ Supabase PostgreSQL is the system of record; the trading engine runs locally. Ru
 - Connect directly with psycopg through the session pooler (port 5432). Do not use supabase-py for ledger data: its JSON numbers lose decimal precision and it has no multi-statement transactions.
 - The bot logs in as `trading_bot` and switches to `service_role`. RLS is on for all eight tables with no policies. `anon` and `authenticated` get nothing. `service_role` gets SELECT, INSERT and column-limited UPDATE, never DELETE.
 - Save an order in its own committed write before submitting it. Save fills and the matching order status in one transaction. Change the in-memory ledger only after the commit.
-- Never retry a failed write blindly. On a database outage, send no orders, then reconnect and rebuild state from storage. Never switch to SQLite automatically.
+- Never retry a failed write blindly. On a database outage, send no orders (cancelling waiting purchases is allowed), keep retrying until the session's shutdown time, then reconnect and rebuild state from storage. Never switch to SQLite automatically.
 - Put shared queries in `SqlStorage` in `storage.py`. Any schema change needs a new numbered file in both `migrations/sqlite/` and `migrations/postgres/`; never edit an applied migration.
 - The user runs PostgreSQL migrations in the Supabase SQL Editor. The bot has no rights to change the schema.
 - Tests run on SQLite, and also on a local PostgreSQL when `TEST_DATABASE_URL` is set. Never point tests at Supabase.
@@ -121,7 +121,7 @@ agentic-ai-trading-platform/
 Use a clean module layout and provide an executable entry point. Do not commit .env, API keys, local databases or logs. Include an .env.example with placeholder names only, such as ALPACA_API_KEY, ALPACA_SECRET_KEY, SUPABASE_DB_URL and optional LLM configuration. Do not print secrets. Use least-privilege credentials.
 
 ## 9. Development phases
-Status: Phases 1 and 2 are complete; the order probe and first paper session succeeded on 2026-12-28. Phase 3 is paused: both ideas failed, and the user left research decisions to Claude, who chose to pause new strategy ideas and keep 2022-2026 unseen. Phase 5 (dashboard) was built before Phase 4.
+Status: Phases 1 and 2 are complete; the order probe and first paper session succeeded on 2026-12-28. Phase 3 is paused: both ideas failed, and the user left research decisions to Claude, who chose to pause new strategy ideas and keep 2022-2026 unseen. Phase 5 (dashboard) was built before Phase 4. Phase 6 (reliability review) is done offline and awaits a paper session.
 
 Dashboard rules: it stays read-only (`read_only=True` storage), bound to 127.0.0.1, and gets no broker or AI keys. Never add a control that trades, cancels or changes settings.
 

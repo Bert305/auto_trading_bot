@@ -86,6 +86,7 @@ class PostgresStorage(SqlStorage):
             db = psycopg.connect(
                 **{
                     "connect_timeout": 10, "keepalives_idle": 30, "keepalives_interval": 10,
+                    "keepalives_count": 3,
                     "application_name": "trading-bot", **self._options,
                 },
                 autocommit=True,  # one statement, one commit, unless in transaction()

@@ -46,7 +46,7 @@ from .strategy import PositionView, evaluate
 
 log = logging.getLogger(__name__)
 
-MAX_STORAGE_OUTAGE = timedelta(minutes=10)  # stop the session after this long
+OUTAGE_REMINDER = timedelta(minutes=5)  # how often a continuing outage is logged
 EXIT_RETRY_DELAY = timedelta(seconds=60)  # after the broker refuses a sale
 
 
@@ -84,6 +84,7 @@ class TradingEngine:
         self._exits: dict[str, str] = {}  # symbol -> why it must be sold
         self._broker_positions: dict[str, Decimal] = {}
         self._outage_since: datetime | None = None
+        self._outage_logged: datetime | None = None
         self._active_alerts: set[tuple[str, str | None]] = set()
         self._last_pass: datetime | None = None
         self.daily: DailyRecord
@@ -92,6 +93,8 @@ class TradingEngine:
     def startup(self) -> None:
         """Rebuild state from storage, then reconcile before anything else."""
         now = self.clock.now()
+        if closed := self.storage.close_abandoned_runs():
+            self._say(now, f"{closed} earlier run(s) never closed; now marked INTERRUPTED")
         self.storage.start_run(self.run_id, self.settings.mode, now)
         self._rebuild_ledger()
 
@@ -141,7 +144,8 @@ class TradingEngine:
         """Without the database nothing can be recorded, so no order is sent.
 
         The pass is abandoned and the next one starts from freshly loaded state.
-        Stops already held by the broker keep working meanwhile.
+        Stops already held by the broker keep working meanwhile. There is no time
+        limit: giving up would also give up the end-of-day sale.
         """
         now = self.clock.now()
         try:
@@ -150,17 +154,46 @@ class TradingEngine:
                 # A commit may have succeeded although its reply was lost.
                 self._rebuild_ledger()
             self._pass(now, full)
+            if self._outage_since:
+                began = self._outage_since.astimezone(ET)
+                self._event(now, "DATABASE_OUTAGE", "CRITICAL", None,
+                            f"recovered; it began at {began:%H:%M} ET")
+                self._outage_since = self._outage_logged = None
         except StorageUnavailable as exc:
             self._outage_since = self._outage_since or now
-            self._say(now, f"DATABASE UNAVAILABLE, no orders sent and trailing exits are NOT "
-                      f"running: {exc}", logging.ERROR)
-            if now - self._outage_since >= MAX_STORAGE_OUTAGE:
-                raise
-            return
-        if self._outage_since:
-            self._event(now, "DATABASE_OUTAGE", "CRITICAL", None,
-                        f"recovered; it began at {self._outage_since.isoformat()}")
-            self._outage_since = None
+            exposure = self._reduce_exposure_without_storage(now)
+            if self._outage_logged is None or now - self._outage_logged >= OUTAGE_REMINDER:
+                self._outage_logged = now
+                self._say(now, "DATABASE UNAVAILABLE, no orders sent and trailing exits are NOT "
+                          f"running. Still retrying. {exposure} ({exc})", logging.ERROR)
+
+    def _reduce_exposure_without_storage(self, now: datetime) -> str:
+        """Cancel our waiting purchases: one could fill with no stop behind it.
+
+        Cancelling needs no record, because reconciliation reads the outcome from
+        the broker later. Returns what the user should know about open positions.
+        """
+        try:
+            ours = [o for o in self.broker.list_open_orders()
+                    if o.client_order_id.startswith(self.order_prefix)]
+            for order in ours:
+                if order.side is Side.BUY:
+                    self.broker.cancel_order(order.client_order_id)
+                    self._say(now, f"CANCEL requested: {order.symbol} purchase, "
+                              "because the database is unavailable")
+            held = self.broker.get_positions()
+        except BrokerError:
+            return "The broker cannot be reached either; stops it already holds keep working."
+        selling = {o.symbol for o in ours if o.side is Side.SELL}
+        known = {*self.settings.watchlist, *self.ledger.positions}
+        exposed = sorted(s for s in held if s in known and s not in selling)
+        if exposed:
+            return f"NO STOP at the broker for {', '.join(exposed)}: consider selling by hand."
+        return "Stops at the broker keep working." if held else "No open positions."
+
+    @property
+    def storage_down(self) -> bool:
+        return self._outage_since is not None
 
     def _pass(self, now: datetime, full: bool) -> None:
         phase = self.plan.phase_at(now)
@@ -290,7 +323,6 @@ class TradingEngine:
             return  # keep the last trustworthy valuation
         equity = self.ledger.equity(self.marks)
         hit = risk.loss_threshold_hit(equity, self.daily.baseline_equity, self.settings.risk)
-        newly_locked = hit and not self.daily.loss_locked
         # Set in memory first: a failed save must never leave entries unlocked.
         self.daily = replace(
             self.daily,
@@ -299,12 +331,10 @@ class TradingEngine:
             unrealized_pnl=self.ledger.unrealized(self.marks),
             loss_locked=self.daily.loss_locked or hit,
         )
-        with self.storage.transaction():
-            self.storage.save_daily(self.daily, now)
-            if newly_locked:
-                self._event(now, "DAILY_LOSS_LOCK", "CRITICAL", None,
-                            f"strategy P&L ${equity - self.daily.baseline_equity:.2f}; "
-                            "new entries blocked for the rest of the session")
+        self.storage.save_daily(self.daily, now)
+        self._alert(now, "DAILY_LOSS_LOCK", "CRITICAL", None,
+                    f"strategy P&L ${equity - self.daily.baseline_equity:.2f}; new entries "
+                    "blocked for the rest of the session" if self.daily.loss_locked else None)
 
     # --- entries: cancelling ---------------------------------------------------
     def _cancel_entries(self, now: datetime, everything: bool) -> None:
@@ -554,8 +584,8 @@ class TradingEngine:
         if message is None:
             self._active_alerts.discard(key)
         elif key not in self._active_alerts:
-            self._active_alerts.add(key)
             self._event(now, kind, severity, symbol, message)
+            self._active_alerts.add(key)  # last, so that a failed save is tried again
 
     def _event(
         self, now: datetime, kind: str, severity: str, symbol: str | None, message: str
@@ -563,6 +593,13 @@ class TradingEngine:
         self.storage.save_event(self.run_id, RiskEvent(kind, severity, symbol, message, now))
         text = f"{kind} {symbol or ''} {message}".replace("  ", " ")
         self._say(now, text, logging.ERROR if severity == "CRITICAL" else logging.WARNING)
+
+    def record_failure(self, error: Exception) -> None:
+        """Note an unexpected error. Only its type: a message could hold anything."""
+        now = self.clock.now()
+        self._event(now, "SESSION_FAILED", "CRITICAL", None,
+                    f"the bot stopped on {type(error).__name__}; see the terminal")
+        self.storage.finish_run(self.run_id, "FAILED", now)
 
     @staticmethod
     def _say(now: datetime, text: str, level: int = logging.INFO) -> None:

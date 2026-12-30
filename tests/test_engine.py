@@ -5,7 +5,6 @@ from dataclasses import replace
 from datetime import date
 from decimal import Decimal as D
 
-import pytest
 from conftest import DIP, FIVE
 
 from trading_bot.models import OrderStatus, OrderType, Purpose
@@ -280,8 +279,9 @@ def test_failure_right_after_submission_does_not_duplicate(harness, monkeypatch)
     h.run(1)
     assert [o.status for o in h.orders()] == [OrderStatus.PENDING_SUBMIT]
     h.run(2)
-    assert [o.status for o in h.orders(Purpose.ENTRY)] == [OrderStatus.FILLED]
-    assert h.engine.ledger.positions["DEMO1"].qty == h.broker.positions["DEMO1"]
+    # The outage cancelled the waiting purchase, and it was never sent again.
+    assert [o.status for o in h.orders()] == [OrderStatus.CANCELED]
+    assert not h.broker.positions and not h.engine.ledger.positions
 
 
 def test_fill_and_order_status_are_saved_together(harness, monkeypatch):
@@ -311,15 +311,3 @@ def test_commit_with_a_lost_reply_is_recovered(harness, monkeypatch):
     assert len(h.storage.fills()) == 1 and not h.engine.ledger.positions
     h.run(1)
     assert h.engine.ledger.positions["DEMO1"].qty == h.broker.positions["DEMO1"]
-
-
-def test_long_outage_stops_the_session(harness, monkeypatch):
-    h = harness({"DEMO1": DIP})
-
-    def down():
-        raise StorageUnavailable("simulated outage")
-
-    monkeypatch.setattr(h.storage, "ensure_connected", down)
-    h.run(2)
-    with pytest.raises(StorageUnavailable):
-        h.run(1)
