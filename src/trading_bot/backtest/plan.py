@@ -103,3 +103,23 @@ LEARN_PERCENTILE = 99
 # RANDOM_PERCENTILE % of random entries. Before that, results are progress, not proof.
 # If the model or its settings change, the count starts again from zero.
 SHADOW_TRADES = 250
+
+# --- Shadow trials, Stage 1 of the scanner roadmap ----------------------------------
+# Written on 2026-12-30, after v1's first recorded day (no trades) and before v2 existed.
+# v1 is the trial above. v2 is the same model, but it trades ten symbols and also learns
+# from the five new ones. Each has its own files, start date and SHADOW_TRADES count.
+# v2 has a higher bar because a second trial is a second chance to get lucky.
+# The new five were named in the user's roadmap. They are known past winners, so v2 may
+# only be judged on days after it was switched on, never on earlier years.
+EXPANDED = (*GROUPS["watchlist"], "AAPL", "AMZN", "META", "MSFT", "IWM")
+SHADOW_PERCENTILE = {"v1": 95, "v2": 97.5}
+# The exits and limits both trials use, copied from settings.yaml on 2026-12-30. They stay
+# fixed here so that changing the bot's settings cannot change a running trial.
+TRIAL_STRATEGY = {"stop_loss_pct": Decimal("0.02"), "trailing_stop_pct": Decimal("0.03")}
+TRIAL_RISK = {
+    "initial_allocation": Decimal(200), "max_open_positions": 3, "max_entries_per_day": 3,
+    "no_entry_last_minutes": 15, "entry_limit_buffer_pct": Decimal("0.002"),
+    "entry_order_ttl_minutes": 10, "flatten_minutes_before_close": 10,
+}
+# The trained models have seen 2022-2026. Never score them on those years: a fair test
+# there has to retrain from scratch on earlier days only, as learn.walk_forward does.

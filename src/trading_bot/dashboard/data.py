@@ -23,7 +23,7 @@ from ..storage import DailyRecord, RiskEvent, RunRecord, SQLiteStorage, SqlStora
 
 BACKTESTS = PROJECT_ROOT / "data" / "backtests"
 RESEARCH = PROJECT_ROOT / "data" / "research"
-SHADOW = PROJECT_ROOT / "data" / "shadow"
+SHADOW = (PROJECT_ROOT / "data" / "shadow", PROJECT_ROOT / "data" / "shadow-v2")
 ROW_LIMIT = 500
 QUIET_AFTER = timedelta(minutes=15)  # the bot saves after every 5-minute bar
 
@@ -281,17 +281,18 @@ def research_notes(folder: Path) -> dict[str, Any] | None:
         return None
 
 
-def shadow_report(folder: Path) -> tuple[str, list[dict[str, str]]] | None:
-    """The ML practice report and its trades, newest first. None if it is off."""
+def shadow_report(folder: Path) -> tuple[dict[str, Any], str, list[dict[str, str]]] | None:
+    """An ML trial's summary, report and trades, newest first. None if it has none yet."""
     try:
         text = (folder / "report.txt").read_text(encoding="utf-8")
-    except OSError:
+        summary = json.loads((folder / "summary.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return None
     path = folder / "trades.csv"
     if not path.exists():
-        return text, []
+        return summary, text, []
     with path.open(encoding="utf-8", newline="") as file:
-        return text, list(csv.DictReader(file))[::-1][:ROW_LIMIT]
+        return summary, text, list(csv.DictReader(file))[::-1][:ROW_LIMIT]
 
 
 def trade_curve(path: Path) -> list[tuple[datetime, float]]:

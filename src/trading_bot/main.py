@@ -8,6 +8,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 import uuid
 from dataclasses import replace
 from datetime import date, timedelta
@@ -140,10 +141,14 @@ def shadow(settings: Settings, action: str) -> int:
     from .backtest import shadow as practice
 
     if action == "start":
-        print(practice.start())
+        for trial in practice.TRIALS:
+            print(practice.start(trial))
         print("Preparing prices and lessons. The first time takes several minutes.", flush=True)
-    print(practice.report(settings) if action == "status" and practice.is_on()
-          else practice.update(settings))
+    if action == "status":
+        on = [practice.report(settings, t) for t in practice.TRIALS if practice.is_on(t)]
+        print("\n".join(on) or "Shadow mode is off; run 'shadow start' first.")
+    else:
+        print(practice.update_all(settings))
     return 0
 
 
@@ -152,10 +157,17 @@ def practice_after_session(settings: Settings) -> None:
     try:
         from .backtest import shadow as practice
 
-        if practice.is_on():
-            print("\nThe session is finished. Updating the ML practice results (Ctrl+C to skip).",
+        if any(map(practice.is_on, practice.TRIALS)):
+            print("\nThe session is finished. Next: the ML practice results (Ctrl+C to skip).",
                   flush=True)
-            print(practice.update(settings))
+            now = SystemClock().now()
+            session = StaticNyseCalendar().session(now.astimezone(ET).date())
+            ready = session and practice.prices_ready_at(session)
+            if ready and session.close <= now < ready:
+                print(f"Waiting until {ready.astimezone(ET):%H:%M} ET for today's full prices. "
+                      "The bot itself is already closed.", flush=True)
+                time.sleep((ready - now).total_seconds())
+            print(practice.update_all(settings))
     except KeyboardInterrupt:
         print("Skipped. The next update catches up.")
     except Exception as exc:  # never let practice turn a good session into an error

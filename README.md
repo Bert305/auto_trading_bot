@@ -287,15 +287,23 @@ The model learns from past prices and says what it would buy. It cannot place or
 .\.venv\Scripts\python.exe -m trading_bot shadow status   # show the results so far
 ```
 
-- After that it updates by itself when a `paper` session ends, using that day's finished prices. `shadow update` does the same by hand. Missed days are filled in.
+- After that it updates by itself when a `paper` session ends. It first waits until about 4:21 PM ET, because free full-market prices arrive 15 minutes late. `shadow update` does the same by hand. Missed days are filled in.
 - `shadow start` downloads prices from 2022 until today, for lessons only. It shows no results for those years, so they stay usable for a fair test later.
 - It retrains at the start of every quarter on all earlier days. Each guess uses only prices known at that moment, and a recorded guess is never changed.
-- It is judged once, on its first 250 trades, which should take about a year. Until then, good or bad results can be luck. The marks are in `backtest/plan.py`.
+- Two trials run side by side, each with its own files, start date and count. They use the same model:
+
+  | Trial | Trades | Learns from | Must beat | Files |
+  |---|---|---|---|---|
+  | v1 | The original 5 stocks | 14 symbols | 95% of random entries | `data/shadow` |
+  | v2 | All 10 stocks | 19 symbols | 97.5% (a second trial is a second chance to get lucky) | `data/shadow-v2` |
+
+- Each is judged once, on its own first 250 trades, which could take a year or more. Until then, good or bad results can be luck. The marks are in `backtest/plan.py`.
 - More data can make the model better, but nothing guarantees that it will make money.
-- Changing the strategy or risk settings changes what is being measured. To start again, move the `data/shadow` folder away and run `shadow start`.
+- The trials have their own fixed exits and limits, so changing the bot's settings or stock list does not affect them. To try a different idea, add a new trial in `backtest/shadow.py`; never edit a running one.
+- The models have learned from 2022-2026, so they must never be scored on those years.
 - It learns from full-market prices. The bot's live feed covers one exchange only, so real signals would differ a little.
 
-Results are also on the dashboard's ML practice tab. Everything is saved in `data/shadow`.
+Results are also on the dashboard's ML practice tab, side by side.
 
 ## Safety rules worth knowing
 
@@ -353,6 +361,47 @@ docker stop trading-bot-test-db
 
 `data/` holds the log, the kill-switch file and any SQLite database, and is gitignored. Each simulation has its own ledger, so runs do not affect each other. Older SQLite simulations are not copied to Supabase.
 
+## Roadmap: market scanner and strategy research
+
+Goal: find out whether choosing from more stocks, with costs taken into account, can beat the results so far. It grows in stages, and each needs the owner's approval before it starts. Finishing a stage means the tools work, not that a strategy makes money.
+
+| Stage | Stocks | What it adds | Data on Alpaca's free plan |
+|---|---|---|---|
+| 1 | 10, fixed list | AAPL, AMZN, META, MSFT and IWM; a separate ML trial (v2) | Enough |
+| 2 | 25-50, filtered | Filters for volume, relative volume, volatility, ATR, spread, fractional trading and data quality; trials with smaller, volatility-adjusted moves and 1-minute prices | Probably enough if prices are fetched in groups |
+| 3 | 100-500, scanner | Ranking, daily lists, unusual volume and momentum, missed opportunities, new ML trials, a Market Scanner tab | Partly: live prices come from one exchange with 1-5% of trading, so rankings need 15-minute-delayed data |
+| 4 | 1,000+ | Market regimes, sector momentum, adaptive thresholds, model monitoring | Needs research; the paid plan was $99 a month on 2026-12-30 |
+
+Later ideas for the model: ATR, spread and sector performance as inputs, and a review of missed opportunities. It already uses relative volume, distance from VWAP, momentum, volatility and time of day, and already predicts the return after costs.
+
+Rules for every stage:
+
+- $200, $50 per trade, 3 positions, all risk controls, and paper trading only.
+- New ideas become new trials with their own files, count and stricter bar. Nothing changes a running trial or the bot's settings by itself.
+- No look-ahead, and no testing on today's winners as if they had been chosen back then (survivorship bias).
+- Spreads, slippage and fees are always counted. More trades do not mean more profit.
+- No paid data or cloud services without the owner's approval.
+
+A stage is finished when:
+
+- all tests pass, and API use stays within Alpaca's limits
+- prices are complete enough, and the scanner runs reliably
+- risk controls still work, and trials are recorded separately
+- the dashboard matches the saved records
+- running costs are written down
+- the owner approves the next stage
+
+### Stage 1 checklist
+
+- [x] Check the five new stocks on 2026-12-28 to 30: active, fractional, no missing 5-minute bars, typical spread 0.004%-0.023%
+- [x] Fix v1's rules so the bot's settings cannot change it; its recorded guesses are reproduced exactly
+- [x] Expand the bot's list to 10
+- [x] Add trial v2 and the side-by-side dashboard table
+- [ ] Run a paper session with 10 stocks
+- [ ] Review Stage 1 together and decide on Stage 2
+
+Running costs for Stage 1: $0 for data. AI notes can cost up to about twice as much per run, within the same monthly limit.
+
 ## Phase 2 checklist
 
 - [x] Supabase storage, restricted role and row level security
@@ -374,7 +423,7 @@ Reliability review. Everything here runs offline in `tests/test_reliability.py` 
 - [x] Whole network down, and connections that drop again while recovering
 - [x] Unexpected errors: recorded as "Failed", with open positions named in the terminal
 - [x] Early closes, partly filled sales and stops, dead price feed, kill switch, duplicate orders, overnight positions
-- [ ] Run a paper session on the updated bot
+- [x] Run a paper session on the updated bot (2026-12-30, including 55 minutes asleep)
 
 ## Phase 4 checklist
 

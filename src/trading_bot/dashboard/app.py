@@ -274,18 +274,34 @@ def _notes(settings: Settings) -> None:
 
 
 def _practice() -> None:
-    found = data.shadow_report(data.SHADOW)
-    if found is None:
+    trials = [t for t in map(data.shadow_report, data.SHADOW) if t]
+    if not trials:
         st.info("ML practice is off. See the Machine learning section of README.md.")
         return
-    text, trades = found
-    st.caption("What the machine learning model would have bought. No orders were placed.")
-    st.code(text, language=None)
+    st.caption("What the machine learning models would have bought. No orders were placed. "
+               "Each trial is judged once, on its own trades. Do not pick the one that is ahead.")
+
+    def average(value: float | None) -> str:
+        return "" if value is None else f"{value:+.3%}"
+
     _table([{
-        "Would buy (ET)": _when(datetime.fromisoformat(t["signal_at"])), "Symbol": t["symbol"],
-        "Would sell (ET)": _when(datetime.fromisoformat(t["exited"])),
-        "Price": _price(Decimal(t["entry_price"])), "Result": f"{float(t['net_return']):+.2%}",
-    } for t in trades], "It has not wanted to buy anything yet.")
+        "Trial": f"{s['name']}: {s['title']}", "Sessions": s["sessions"],
+        "Trades": f"{s['trades']} of {s['needed']}",
+        "Result, normal costs": _money(Decimal(str(s.get("profit_base", 0)))),
+        "Per trade": average(s.get("average_base")),
+        "Result, high costs": _money(Decimal(str(s.get("profit_harsh", 0)))),
+        "Per trade, high costs": average(s.get("average_harsh")), "Verdict": s["verdict"],
+    } for s, _, _ in trials], "")
+    for summary, text, trades in trials:
+        st.subheader(f"Trial {summary['name']}: {summary['title']}")
+        _table([{
+            "Would buy (ET)": _when(datetime.fromisoformat(t["signal_at"])), "Symbol": t["symbol"],
+            "Would sell (ET)": _when(datetime.fromisoformat(t["exited"])),
+            "Price": _price(Decimal(t["entry_price"])),
+            "Result": f"{float(t['net_return']):+.2%}",
+        } for t in trades], "It has not wanted to buy anything yet.")
+        with st.expander("Full report"):
+            st.code(text, language=None)
 
 
 def _costs(settings: Settings, view: data.LedgerView) -> None:

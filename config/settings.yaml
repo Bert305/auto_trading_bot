@@ -44,7 +44,8 @@ storage:
   kill_switch_path: data/KILL_SWITCH
 
 paper:
-  watchlist: [SPY, QQQ, NVDA, TSLA, AMD]              # your choice of real symbols, for example [ABC, XYZ]
+  # Your choice of real symbols. If several signal at once, earlier ones go first.
+  watchlist: [SPY, QQQ, NVDA, TSLA, AMD, AAPL, AMZN, META, MSFT, IWM]
   poll_seconds: 5            # how often orders and stops are checked
   bar_delay_seconds: 10      # wait after each bar closes for its data to arrive
 

@@ -132,6 +132,14 @@ def test_the_page_renders(settings, monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", [APP, str(config), "sqlite"])
 
     monkeypatch.setattr(data, "RESEARCH", tmp_path)
+    folders = tmp_path / "v1", tmp_path / "v2"
+    monkeypatch.setattr(data, "SHADOW", folders)
+    for folder, trades in zip(folders, (3, 7)):
+        folder.mkdir()
+        (folder / "report.txt").write_text(f"report of {folder.name}", encoding="utf-8")
+        (folder / "summary.json").write_text(json.dumps({
+            "name": folder.name, "title": "t", "sessions": 1, "trades": trades, "needed": 250,
+            "verdict": "Too early", "profit_base": -0.5, "average_base": -0.001}), encoding="utf-8")
     (tmp_path / "2026-12-30.json").write_text(json.dumps({
         "created_at": "2026-12-30T14:00:00+00:00", "provider": "ollama", "model": "m",
         "symbols": [{"symbol": "NVDA", "status": "ok", "tone": "mixed", "removed": 1,
@@ -143,6 +151,8 @@ def test_the_page_renders(settings, monkeypatch, tmp_path):
     page = AppTest.from_file(APP, default_timeout=30).run()
     assert any("[click](http://bad) **fact**" in t.value for t in page.text)  # not Markdown
     assert not any("bad" in m.value for m in page.markdown)
+    assert {"report of v1", "report of v2"} <= {c.value for c in page.code}
+    assert any("7 of 250" in str(d.value.to_dict()) for d in page.dataframe)
     assert not page.exception and "no local database" in page.error[0].value
 
     assert main(["--config", str(config), "simulate"]) == 0

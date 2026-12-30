@@ -1,5 +1,6 @@
 import ast
 import json
+import socket
 import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -127,7 +128,11 @@ def test_preview_and_no_provider_never_call_a_model(settings, monkeypatch, tmp_p
         research.run(settings, tmp_path, lambda *a: pytest.fail("fetched"), now=NOW)
 
 
-def test_two_runs_cannot_overlap():
+def test_two_runs_cannot_overlap(monkeypatch):
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    monkeypatch.setattr(research, "LOCK_PORT", port)  # so a real run cannot clash
     with research.only_one_run():
         with pytest.raises(ConfigError, match="already"), research.only_one_run():
             pass
