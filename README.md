@@ -108,6 +108,7 @@ Run each as `python -m trading_bot <command>`.
 | `backtest download` / `backtest run` | Replays past prices (see Backtesting) |
 | `dashboard` | Opens the read-only page (see Dashboard) |
 | `research --preview` / `research` | Optional AI notes on watchlist news (see AI notes) |
+| `shadow start` / `update` / `status` | Machine learning practice on new days; places no orders |
 | `kill-switch on` / `off` / `status` | Blocks new entries, including in simulations |
 
 The default `demo` scenario shows a trailing-stop exit, a crash that fires a broker-held stop and trips the $5 daily loss threshold, and a later entry being refused because of it.
@@ -241,11 +242,17 @@ A backtest replays past days through the same engine that trades the paper accou
 .\.venv\Scripts\python.exe -m trading_bot backtest run --period develop --group sectors
 ```
 
-`backtest rotation` tests a second idea, monthly sector rotation, on daily prices. It exists only as a backtest; the bot does not trade it.
+Three more ideas exist only as backtests; the bot does not trade them:
+
+- `backtest rotation`: monthly sector rotation, on daily prices.
+- `backtest uptrend`: the dip strategy, buying only stocks above their 200-day average.
+- `backtest learn`: machine learning picks the entries. It retrains every quarter on all earlier days and is judged only on days it has not seen. It takes a few minutes and needs `pip install -e ".[ml]"`.
 
 | Strategy | Result |
 |---|---|
 | Dip-and-recovery (what the bot trades), 2016-2021 | FAIL: lost money, and random entries did better |
+| Dip-and-recovery in uptrends only, 2016-2021 | FAIL: lost 0.24% per trade; beat 17.4% of random entries. Dropped |
+| Machine learning entries, 2018-2021 | FAIL: beat 100% of 2000 random sets, but lost 0.02% per trade after normal costs and 0.22% after harsh ones |
 | Monthly sector rotation, 2016-2021 | FAIL: made money with smaller drops, but its picks were no better than random ones |
 | Monthly sector rotation, 2000-2015 (same rule, one run) | FAIL: same pattern; beat 51.8% of random picks and needed 95%. Dropped |
 
@@ -269,6 +276,26 @@ A second, separately written version of the exit rules recomputes every trade th
 - Inside a 5-minute bar, the order of the high and low is unknown.
 - Backtests use prices from all US exchanges. The live bot sees only IEX, so some signals would differ.
 - Past results do not predict future ones.
+
+## Machine learning (practice only)
+
+The model learns from past prices and says what it would buy. It cannot place orders. In **shadow mode** it practices on new days, and you see how it would have done.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[ml]"
+.\.venv\Scripts\python.exe -m trading_bot shadow start    # once; takes several minutes
+.\.venv\Scripts\python.exe -m trading_bot shadow status   # show the results so far
+```
+
+- After that it updates by itself when a `paper` session ends, using that day's finished prices. `shadow update` does the same by hand. Missed days are filled in.
+- `shadow start` downloads prices from 2022 until today, for lessons only. It shows no results for those years, so they stay usable for a fair test later.
+- It retrains at the start of every quarter on all earlier days. Each guess uses only prices known at that moment, and a recorded guess is never changed.
+- It is judged once, on its first 250 trades, which should take about a year. Until then, good or bad results can be luck. The marks are in `backtest/plan.py`.
+- More data can make the model better, but nothing guarantees that it will make money.
+- Changing the strategy or risk settings changes what is being measured. To start again, move the `data/shadow` folder away and run `shadow start`.
+- It learns from full-market prices. The bot's live feed covers one exchange only, so real signals would differ a little.
+
+Results are also on the dashboard's ML practice tab. Everything is saved in `data/shadow`.
 
 ## Safety rules worth knowing
 
@@ -377,6 +404,11 @@ Done before Phase 4 (AI research, optional) because it is more useful now.
 - [x] Test sector rotation on 2016-2021: FAILED
 - [x] Get 1999-2015 prices and compare the source with Alpaca: found payouts missing from Alpaca's data
 - [x] Run sector rotation once on 1999-2015 prices: FAILED, idea dropped
+- [x] Test dips in an uptrend on 2016-2021: FAILED, idea dropped
+- [x] Test machine learning entries on 2018-2021: FAILED, but far better than random entries
+- [x] Build ML shadow mode; its trades match the backtest exactly on October-December 2021
+- [x] Switch shadow mode on (2026-12-30)
+- [ ] Judge shadow mode at 250 trades
 - [ ] Recheck trades with 1-minute bars, and compare IEX with full-market signals
 - [ ] Run the 2022-2024 period to see whether the results hold up
 - [ ] Run the 2025-2026 final exam, once

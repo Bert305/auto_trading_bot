@@ -8,6 +8,7 @@ from collections import Counter
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from .compare import (
 )
 from .history import HISTORY, CachedCalendar, SymbolHistory, completeness, load
 from .replay import Replay, Trade, replay, sessions_between
+from .uptrend import load_closes, uptrend_days
 
 RESULTS = PROJECT_ROOT / "data" / "backtests"
 
@@ -42,8 +44,9 @@ def net_return(trade: Trade) -> float:
 
 
 def run(settings: Settings, period: str, group: str, folder: Path = HISTORY,
-        results: Path = RESULTS) -> str:
-    output = results / f"{period}-{group}.txt"
+        results: Path = RESULTS, uptrend: bool = False) -> str:
+    name = f"{period}-{'uptrend' if uptrend else group}"
+    output = results / f"{name}.txt"
     if period == "final" and output.exists():
         raise ConfigError(f"the final exam for {group} was already taken; see {output}")
     first, last = plan.PERIODS[period]
@@ -53,18 +56,28 @@ def run(settings: Settings, period: str, group: str, folder: Path = HISTORY,
     names = dict.fromkeys([*symbols, plan.BENCHMARK])
     everything = {s: load(s, first, last, folder) for s in names}
     histories = {s: everything[s] for s in symbols}
+    entry_days, percentile, rule = None, plan.RANDOM_PERCENTILE, ""
+    if uptrend:
+        n, percentile = plan.UPTREND_AVERAGE, plan.UPTREND_PERCENTILE
+        entry_days = {s: uptrend_days(load_closes(s, sessions, folder), n) for s in symbols}
+        sessions = sessions[n - 1:]  # the first one only supplies warm-up bars
+        rule = f", only above the {n}-day average"
 
-    lines = [f"=== Backtest: {period} period, {group} group ===",
+    lines = [f"=== Backtest: {period} period, {group} group{rule} ===",
              f"{sessions[1].date} to {sessions[-1].date}, {len(sessions) - 1} sessions",
              f"Symbols: {', '.join(symbols)}", "", "Data (5-minute bars present / expected):"]
     for symbol in symbols:
         present, expected = completeness(histories[symbol], sessions)
         lines.append(f"  {symbol:<5} {present} / {expected} ({present / expected:.2%})")
+    if entry_days:
+        share = ", ".join(f"{s} {len(d) / (len(sessions) - 1):.0%}" for s, d in entry_days.items())
+        lines += ["", f"Days in an uptrend: {share}"]
 
     # The cost levels are independent, so each gets its own process.
     with ProcessPoolExecutor(len(plan.SLIPPAGE_BPS)) as pool:
         jobs = {
-            level: pool.submit(_checked_replay, settings, histories, calendar, sessions, slippage)
+            level: pool.submit(_checked_replay, settings, histories, calendar, sessions, slippage,
+                               entry_days)
             for level, slippage in plan.SLIPPAGE_BPS.items()
         }
         replays = {level: job.result() for level, job in jobs.items()}
@@ -76,14 +89,14 @@ def run(settings: Settings, period: str, group: str, folder: Path = HISTORY,
         if level == "base":
             base = result
             results.mkdir(parents=True, exist_ok=True)
-            _write_trades(result.trades, results / f"{period}-{group}-trades.csv")
+            _write_trades(result.trades, results / f"{name}-trades.csv")
 
     beaten = None
     if base.trades:
-        beaten, text = _against_random(base, histories, sessions, settings)
+        beaten, text = _against_random(base, histories, sessions, settings, entry_days)
         lines += ["", *text]
     lines += ["", *_benchmarks(histories, everything[plan.BENCHMARK], sessions, settings)]
-    lines += ["", *_verdict(summaries, beaten)]
+    lines += ["", *_verdict(summaries, beaten, percentile)]
     report = "\n".join(lines) + "\n"
     output.write_text(report, encoding="utf-8")
     return report
@@ -91,9 +104,9 @@ def run(settings: Settings, period: str, group: str, folder: Path = HISTORY,
 
 def _checked_replay(
     settings: Settings, histories: dict[str, SymbolHistory], calendar: CachedCalendar,
-    sessions: Sequence[Session], slippage: Decimal,
+    sessions: Sequence[Session], slippage: Decimal, entry_days: dict[str, set[date]] | None = None,
 ) -> Replay:
-    result = replay(settings, histories, calendar, sessions, slippage)
+    result = replay(settings, histories, calendar, sessions, slippage, entry_days=entry_days)
     check_against_second_implementation(result, histories, calendar, settings, slippage)
     return result
 
@@ -190,11 +203,15 @@ def _by_year(trades: Sequence[Trade], returns: Sequence[float]) -> str:
 
 def _against_random(
     result: Replay, histories: dict[str, SymbolHistory], sessions: Sequence[Session],
-    settings: Settings,
+    settings: Settings, entry_days: dict[str, set[date]] | None = None,
 ) -> tuple[float, list[str]]:
     symbols = [t.symbol for t in result.trades]
+
+    def allowed(symbol: str) -> list[Session]:
+        return [s for s in sessions[1:] if entry_days is None or s.date in entry_days[symbol]]
+
     pools = {
-        s: random_pool(histories[s], sessions[1:], settings, float(plan.SLIPPAGE_BPS["base"]),
+        s: random_pool(histories[s], allowed(s), settings, float(plan.SLIPPAGE_BPS["base"]),
                        plan.RANDOM_POOL_PER_SYMBOL, f"pool-{s}")
         for s in sorted(set(symbols))
     }
@@ -224,14 +241,15 @@ def _benchmarks(
     return lines
 
 
-def _verdict(summaries: dict[str, Summary], beaten: float | None) -> list[str]:
+def _verdict(summaries: dict[str, Summary], beaten: float | None, percentile: int
+) -> list[str]:
     base, harsh = summaries["base"], summaries["harsh"]
     marks = [
         (f"at least {plan.MIN_TRADES} trades", base.trades >= plan.MIN_TRADES),
         ("makes money after base costs", base.trades > 0 and base.net_profit > 0),
         ("makes money after harsh costs", harsh.trades > 0 and harsh.net_profit > 0),
-        (f"beats {plan.RANDOM_PERCENTILE}% of random entry sets",
-         beaten is not None and beaten >= plan.RANDOM_PERCENTILE),
+        (f"beats {percentile}% of random entry sets",
+         beaten is not None and beaten >= percentile),
     ]
     return ["--- Pass marks, fixed in advance ---",
             *(f"  {'PASS' if ok else 'FAIL'}  {name}" for name, ok in marks),

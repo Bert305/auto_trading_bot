@@ -132,11 +132,13 @@ def replay(
     sessions: Sequence[Session],
     slippage_bps: Decimal,
     skip_quiet_days: bool = True,
+    entry_days: dict[str, set[date]] | None = None,
 ) -> Replay:
     """Trade every session after the first, carrying one ledger forward.
 
     Days on which no dip can begin are skipped when nothing is held: the engine
     would do nothing on them. A test checks that skipping changes no result.
+    With `entry_days`, the engine is only shown symbols that may be bought that day.
     """
     symbols = tuple(histories)
     settings = replace(
@@ -154,20 +156,27 @@ def replay(
     engine_log.setLevel(logging.CRITICAL + 1)
     try:
         for previous, session in zip(sessions, sessions[1:]):
-            bars = {s: h.with_warmup(previous.date, session.date) for s, h in histories.items()}
-            active = [s for s in symbols if may_signal(bars[s], settings.strategy)]
-            if active or broker.positions or not skip_quiet_days:
+            shown = tuple(s for s in symbols if entry_days is None or s in broker.positions
+                          or session.date in entry_days[s])
+            bars = {s: histories[s].with_warmup(previous.date, session.date) for s in shown}
+            active = [s for s in shown if may_signal(bars[s], settings.strategy)]
+            if active or broker.positions or (shown and not skip_quiet_days):
                 data.load_day(bars)
                 clock.set(session.open - timedelta(minutes=30))
-                engine = TradingEngine(settings, session, clock, calendar, data, broker, storage,
-                                       STRATEGY_ID, session.date.isoformat())
+                engine = TradingEngine(replace(settings, watchlist=shown), session, clock, calendar,
+                                       data, broker, storage, STRATEGY_ID,
+                                       session.date.isoformat())
                 _run_day(engine, session, clock, broker)
                 current = engine.daily.ending_equity
                 days += 1
                 for event in storage.events(session.date.isoformat()):
                     events[event.kind] = events.get(event.kind, 0) + 1
             equity.append((session.date, current))
-        return Replay(_trades(storage), equity, days, events, dict(broker.positions))
+        trades = _trades(storage)
+        for t in trades:
+            if entry_days is not None and t.entered.date() not in entry_days[t.symbol]:
+                raise RuntimeError(f"bought on a day that was not allowed: {t}")
+        return Replay(trades, equity, days, events, dict(broker.positions))
     finally:
         engine_log.setLevel(level)
         storage.close()

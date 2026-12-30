@@ -61,7 +61,7 @@ def download(symbols: Sequence[str], first: date, last: date, folder: Path = HIS
     calendar = AlpacaCalendar(trading)
     sessions = []
     day = date(2016, 1, 1)
-    while day.year <= 2027:  # one year extra, for settlement dates
+    while day.year <= max(2027, last.year + 1):  # one year extra, for settlement dates
         if found := calendar.session(day):
             sessions.append(found)
         day += timedelta(days=1)
@@ -71,8 +71,11 @@ def download(symbols: Sequence[str], first: date, last: date, folder: Path = HIS
 
     jobs = [(s, y) for s in symbols for y in range(first.year, last.year + 1)]
     jobs = [j for j in jobs if not _path(folder, *j).exists()]
-    print(f"{len(jobs)} symbol-years to download")
     hours = {s.date: s for s in sessions}
+    # Early in January a new year has no prices yet.
+    started = {s.date.year for s in sessions if s.close < datetime.now(UTC)}
+    jobs = [j for j in jobs if j[1] in started]
+    print(f"{len(jobs)} symbol-years to download")
     # Three at a time stays under the free limit of 200 requests per minute.
     with ThreadPoolExecutor(3) as pool:
         for name in pool.map(lambda job: _download_year(client, folder, hours, *job), jobs):
@@ -127,7 +130,8 @@ def _download_daily(
         request = StockBarsRequest(
             symbol_or_symbols=symbol, timeframe=TimeFrame(1, TimeFrameUnit.Day),
             start=datetime(2016, 1, 1, tzinfo=UTC),
-            end=datetime(last.year, last.month, last.day, 23, tzinfo=UTC),
+            end=min(datetime(last.year, last.month, last.day, 23, tzinfo=UTC),
+                    datetime.now(UTC) - timedelta(minutes=20)),
             feed=DataFeed.SIP, adjustment=kind,
         )
         columns[name] = {b.timestamp.date().isoformat(): b.close

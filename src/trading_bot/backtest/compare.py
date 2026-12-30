@@ -21,9 +21,17 @@ from .history import SymbolHistory
 def simulate_trade(
     bars: Sequence[Bar], signal: int, session: Session, settings: Settings, slippage_bps: float
 ) -> tuple[float, float] | None:
-    """(entry price, exit price) for a buy signal at the close of bars[signal].
+    """(entry price, exit price) for a buy signal at the close of bars[signal]."""
+    path = trade_path(bars, signal, session, settings, slippage_bps)
+    return path and path[:2]
 
-    `bars` are one session's bars. Returns None if the entry never fills.
+
+def trade_path(
+    bars: Sequence[Bar], signal: int, session: Session, settings: Settings, slippage_bps: float
+) -> tuple[float, float, int] | None:
+    """(entry price, exit price, index of the exit bar), or None if the entry never fills.
+
+    `bars` are one session's bars.
     """
     strategy, cfg, slip = settings.strategy, settings.risk, slippage_bps / 10_000
     limit = math.floor(
@@ -52,13 +60,13 @@ def simulate_trade(
     for k in range(j, len(bars)):
         bar = bars[k]
         if k >= protected_from and float(bar.low) <= stop:
-            return entry, round(min(float(bar.open), stop) * (1 - slip), 4)
+            return entry, round(min(float(bar.open), stop) * (1 - slip), 4), k
         if k > j:
             peak = max(peak, float(bar.high))
         trail = peak * (1 - float(strategy.trailing_stop_pct))
         if (float(bar.close) <= max(stop_level, trail) or bar.end >= flatten) and k + 1 < len(bars):
-            return entry, round(float(bars[k + 1].open) * (1 - slip), 4)
-    return entry, round(float(bars[-1].close) * (1 - slip), 4)
+            return entry, round(float(bars[k + 1].open) * (1 - slip), 4), k + 1
+    return entry, round(float(bars[-1].close) * (1 - slip), 4), len(bars) - 1
 
 
 def random_pool(

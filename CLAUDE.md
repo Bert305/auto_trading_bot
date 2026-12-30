@@ -121,7 +121,7 @@ agentic-ai-trading-platform/
 Use a clean module layout and provide an executable entry point. Do not commit .env, API keys, local databases or logs. Include an .env.example with placeholder names only, such as ALPACA_API_KEY, ALPACA_SECRET_KEY, SUPABASE_DB_URL and optional LLM configuration. Do not print secrets. Use least-privilege credentials.
 
 ## 9. Development phases
-Status: Phases 1 and 2 are complete; the order probe and first paper session succeeded on 2026-12-28. Phase 3 is paused: both ideas failed, and the user left research decisions to Claude, who chose to pause new strategy ideas and keep 2022-2026 unseen. Phase 5 (dashboard) was built before Phase 4. Phase 6 (reliability review) is done offline and awaits a paper session. Phase 4 (AI notes on news) is built and tested with fake models; the user chose Claude Opus 5.6 on 2026-12-30.
+Status: Phases 1 and 2 are complete; the order probe and first paper session succeeded on 2026-12-28. Phase 3: all four ideas tested so far failed (the last two on 2026-12-30, at the user's request). The user left research decisions to Claude, who chose to keep 2022-2026 unseen. Phase 5 (dashboard) was built before Phase 4. Phase 6 (reliability review) is done offline and awaits a paper session. Phase 4 (AI notes on news) is built and tested with fake models; the user chose Claude Opus 5.6 on 2026-12-30.
 
 AI rules: `agents/` never imports the broker, engine or storage, and no trading code imports `agents/` or reads `data/research/` (`tests/test_research.py` enforces the imports). The model gets no tools, and its output has no buy or sell field. Show its text as plain text, never Markdown. Every call goes through the limits in `agents/model.py`. Do not make a paid call, or raise a limit, without the user's approval.
 
@@ -129,7 +129,11 @@ Dashboard rules: it stays read-only (`read_only=True` storage), bound to 127.0.0
 
 Backtest rules: tune settings on `develop` (2016-2021) only. Do not download, run or inspect `validate` or `final` without the user's go-ahead, and run `final` once. Never change `backtest/plan.py` pass marks, periods or groups in response to results. Report failures plainly.
 
-Backtest results so far: dip-and-recovery failed on 2016-2021; monthly sector rotation failed on 2016-2021 and 2000-2015 and is dropped. Do not retune it or pick one of its neighbor settings. Neither has been run on `validate` or `final`.
+Backtest results so far: dip-and-recovery failed on 2016-2021; monthly sector rotation failed on 2016-2021 and 2000-2015 and is dropped. Do not retune it or pick one of its neighbor settings. On 2026-12-30 two more failed on `develop`: dips in an uptrend (dropped) and machine learning entries (`backtest/learn.py`), which beat all random sets but lost 0.02% per trade after base costs. Do not retune the model or loosen the cost assumptions because of that. Nothing has been run on `validate` or `final`.
+
+Machine learning rules: train only on days before the ones being judged, and keep it out of the trading code (`tests/test_learn.py` checks this) unless an approach passes every mark and the user approves. Shadow mode (`backtest/shadow.py`) records what the model would buy on new days, after the close; `main.py` updates it when a paper session has ended. Never change recorded guesses, and judge it once, at `SHADOW_TRADES`. It downloads 2022 onwards into `data/shadow` for training only: never report results for those years from it.
+
+User's later goals, not approved work: real money some day, and five more stocks. Real money still needs a strategy that passes, months of matching paper results, and a separate reviewed design.
 
 Price sources: the user approved Tiingo (free plan, personal use, never share or commit the data) for historical research. Alpaca's dividend-adjusted prices lack some payouts, such as XLF on 2016-09-19; do not use them for strategies that hold overnight.
 

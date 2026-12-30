@@ -23,12 +23,15 @@ from ..storage import DailyRecord, RiskEvent, RunRecord, SQLiteStorage, SqlStora
 
 BACKTESTS = PROJECT_ROOT / "data" / "backtests"
 RESEARCH = PROJECT_ROOT / "data" / "research"
+SHADOW = PROJECT_ROOT / "data" / "shadow"
 ROW_LIMIT = 500
 QUIET_AFTER = timedelta(minutes=15)  # the bot saves after every 5-minute bar
 
 TESTS = {  # in display order; the first is what the bot trades
     "watchlist": "Dip-and-recovery, your watchlist",
     "sectors": "Dip-and-recovery, sector funds",
+    "uptrend": "Dip-and-recovery in uptrends only, your watchlist",
+    "learn": "Machine learning entries, your watchlist",
     "rotation": "Monthly sector rotation",
 }
 
@@ -276,6 +279,19 @@ def research_notes(folder: Path) -> dict[str, Any] | None:
         return report
     except (OSError, ValueError):
         return None
+
+
+def shadow_report(folder: Path) -> tuple[str, list[dict[str, str]]] | None:
+    """The ML practice report and its trades, newest first. None if it is off."""
+    try:
+        text = (folder / "report.txt").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    path = folder / "trades.csv"
+    if not path.exists():
+        return text, []
+    with path.open(encoding="utf-8", newline="") as file:
+        return text, list(csv.DictReader(file))[::-1][:ROW_LIMIT]
 
 
 def trade_curve(path: Path) -> list[tuple[datetime, float]]:

@@ -89,8 +89,8 @@ def _page(settings: Settings, title: str, ledger_id: str) -> None:
     except LedgerError as exc:
         st.error(f"The saved fills do not add up: {exc}")
         view = None
-    names = ["Overview", "Trades", "Sessions and risk", "Backtests", "Costs", "AI notes"]
-    overview, trades, sessions, backtests, costs, notes = st.tabs(names)
+    names = ["Overview", "Trades", "Sessions and risk", "Backtests", "Costs", "AI notes", "ML practice"]
+    overview, trades, sessions, backtests, costs, notes, practice = st.tabs(names)
     if view:
         with overview:
             _overview(settings, view, live=ledger_id == data.paper_ledger(settings))
@@ -104,6 +104,8 @@ def _page(settings: Settings, title: str, ledger_id: str) -> None:
         _backtests()
     with notes:
         _notes(settings)
+    with practice:
+        _practice()
 
 
 def _overview(settings: Settings, view: data.LedgerView, live: bool) -> None:
@@ -269,6 +271,21 @@ def _notes(settings: Settings) -> None:
                 "Headline": a["headline"], "Source": a["source"],
                 "Used": "No: contains text aimed at an AI" if a["held_back"] else "Yes",
             } for a in result["articles"]], "")
+
+
+def _practice() -> None:
+    found = data.shadow_report(data.SHADOW)
+    if found is None:
+        st.info("ML practice is off. See the Machine learning section of README.md.")
+        return
+    text, trades = found
+    st.caption("What the machine learning model would have bought. No orders were placed.")
+    st.code(text, language=None)
+    _table([{
+        "Would buy (ET)": _when(datetime.fromisoformat(t["signal_at"])), "Symbol": t["symbol"],
+        "Would sell (ET)": _when(datetime.fromisoformat(t["exited"])),
+        "Price": _price(Decimal(t["entry_price"])), "Result": f"{float(t['net_return']):+.2%}",
+    } for t in trades], "It has not wanted to buy anything yet.")
 
 
 def _costs(settings: Settings, view: data.LedgerView) -> None:

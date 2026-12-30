@@ -16,6 +16,7 @@ from trading_bot.backtest import history, plan, report
 from trading_bot.backtest.compare import buy_and_hold, max_drawdown, simulate_trade
 from trading_bot.backtest.history import CachedCalendar, SymbolHistory, split_factors
 from trading_bot.backtest.replay import may_signal, replay
+from trading_bot.backtest.uptrend import uptrend_days
 from trading_bot.config import ConfigError
 from trading_bot.market_data import make_bars
 from trading_bot.models import Bar
@@ -146,6 +147,28 @@ def test_entry_that_never_reaches_its_limit_is_no_trade(settings):
     assert simulate_trade(bars, 4, SESSIONS[0], settings, 5) is None
 
 
+def test_uptrend_uses_only_finished_days():
+    days = [s.date for s in SESSIONS[:6]]
+    closes = list(zip(days, [10.0, 10.0, 13.0, 9.0, 9.0, 99.0]))
+    # Day 3 follows a close above its 3-day average; days 4 and 5 follow closes below it.
+    assert uptrend_days(closes, 3) == {days[3]}
+    changed = [*closes[:5], (days[5], 1.0)]
+    assert uptrend_days(changed, 3) == uptrend_days(closes, 3)  # today's close is not used
+
+
+def test_entries_happen_only_on_allowed_days(settings):
+    histories = [wild_history(s, s, SESSIONS) for s in ("X", "Y")]
+    every = {s.date for s in SESSIONS}
+    unfiltered = run(settings, histories)
+    assert run(settings, histories, entry_days={"X": every, "Y": every}) == unfiltered
+    allowed = {"X": {s.date for s in SESSIONS[::2]}, "Y": set()}
+    result = run(settings, histories, entry_days=allowed)
+    assert result.trades and {t.symbol for t in result.trades} == {"X"}
+    assert all(t.entered.date() in allowed["X"] for t in result.trades)
+    slow = run(settings, histories, entry_days=allowed, skip_quiet_days=False)
+    assert slow.trades == result.trades and slow.equity == result.equity
+
+
 def test_benchmarks():
     a, b = (SymbolHistory(s, {}, {}, {SESSIONS[0].date: 10.0, SESSIONS[1].date: v})
             for s, v in (("A", 20.0), ("B", 10.0)))
@@ -182,7 +205,7 @@ def saved_history(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_full_report_and_one_time_final_exam(settings, saved_history):
+def test_full_report_and_one_time_final_exam(settings, saved_history, monkeypatch):
     text = report.run(settings, "final", "watchlist", saved_history, saved_history / "out")
     assert "Overall:" in text and "Strategy beats" in text and "(100.00%)" in text
     with pytest.raises(ConfigError, match="already taken"):
@@ -190,6 +213,13 @@ def test_full_report_and_one_time_final_exam(settings, saved_history):
     first = report.run(settings, "develop", "watchlist", saved_history, saved_history / "out")
     again = report.run(settings, "develop", "watchlist", saved_history, saved_history / "out")
     assert first == again
+    monkeypatch.setattr(plan, "UPTREND_AVERAGE", 3)
+    text = report.run(settings, "develop", "watchlist", saved_history, saved_history / "out",
+                      uptrend=True)
+    assert "Days in an uptrend: X" in text and "beats 98% of random" in text
+    assert (saved_history / "out" / "develop-uptrend.txt").exists()
+    # The unfiltered report is untouched.
+    assert (saved_history / "out" / "develop-watchlist.txt").read_text() == first
 
 
 def test_final_period_needs_confirmation(capsys):

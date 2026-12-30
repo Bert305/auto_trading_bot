@@ -110,7 +110,7 @@ def check_database(settings: Settings) -> int:
 
 def backtest(settings: Settings, args: argparse.Namespace) -> int:
     # Imported here because pandas is slow to load and only backtests need it.
-    from .backtest import history, plan, report, rotation, tiingo
+    from .backtest import history, learn, plan, report, rotation, tiingo
 
     if args.period == "final" and not args.final_exam:
         raise ConfigError("the final period may be used once; add --final-exam if you are ready")
@@ -123,11 +123,44 @@ def backtest(settings: Settings, args: argparse.Namespace) -> int:
     elif args.action == "download":
         symbols = dict.fromkeys([s for g in plan.GROUPS.values() for s in g] + [plan.BENCHMARK])
         history.download(list(symbols), *plan.PERIODS[args.period])
+    elif args.action in ("uptrend", "learn") and args.period != "develop":
+        raise ConfigError(f"the {args.action} test is only approved for the develop period")
+    elif args.action == "learn":
+        print(learn.run(settings, report.RESULTS))
+    elif args.action == "uptrend":
+        print(report.run(settings, args.period, plan.UPTREND_GROUP, uptrend=True))
     elif args.action == "rotation":
         print(rotation.run(settings, args.period))
     else:
         print(report.run(settings, args.period, args.group))
     return 0
+
+
+def shadow(settings: Settings, action: str) -> int:
+    from .backtest import shadow as practice
+
+    if action == "start":
+        print(practice.start())
+        print("Preparing prices and lessons. The first time takes several minutes.", flush=True)
+    print(practice.report(settings) if action == "status" and practice.is_on()
+          else practice.update(settings))
+    return 0
+
+
+def practice_after_session(settings: Settings) -> None:
+    """The trading session is over, so a problem here cannot affect it."""
+    try:
+        from .backtest import shadow as practice
+
+        if practice.is_on():
+            print("\nThe session is finished. Updating the ML practice results (Ctrl+C to skip).",
+                  flush=True)
+            print(practice.update(settings))
+    except KeyboardInterrupt:
+        print("Skipped. The next update catches up.")
+    except Exception as exc:  # never let practice turn a good session into an error
+        print(f"ML practice was not updated ({type(exc).__name__}). "
+              "The next update catches up; the session itself is fine.")
 
 
 def research(settings: Settings, preview: bool) -> int:
@@ -222,11 +255,13 @@ def _parser() -> argparse.ArgumentParser:
     paper = commands.add_parser("paper", help="trade today's session in the Alpaca paper account")
     paper.add_argument("--allow-paper-orders", action="store_true", help="required confirmation")
     test = commands.add_parser("backtest", help="replay past prices; places no orders")
-    test.add_argument("action", choices=("download", "run", "rotation"))
+    test.add_argument("action", choices=("download", "run", "rotation", "uptrend", "learn"))
     test.add_argument("--period", choices=("develop", "validate", "final", "earlier"),
                       default="develop")
     test.add_argument("--group", choices=("watchlist", "sectors"), default="watchlist")
     test.add_argument("--final-exam", action="store_true", help="confirm the one-time final test")
+    ml = commands.add_parser("shadow", help="ML model practices on new days; places no orders")
+    ml.add_argument("action", choices=("start", "update", "status"))
     commands.add_parser("dashboard", help="open the read-only page in your browser")
     notes = commands.add_parser("research", help="AI notes on watchlist news; cannot trade")
     notes.add_argument("--preview", action="store_true",
@@ -269,11 +304,16 @@ def main(argv: list[str] | None = None) -> int:
             return dashboard(settings, args.config)
         if args.command == "research":
             return research(settings, args.preview)
+        if args.command == "shadow":
+            return shadow(settings, args.action)
         if args.command == "backtest":
             return backtest(settings, args)
         _setup_logging(settings.storage.sqlite_path.parent)
         if args.command == "paper":
-            return run_paper(settings, open_storage, args.allow_paper_orders)
+            code = run_paper(settings, open_storage, args.allow_paper_orders)
+            if code == 0:
+                practice_after_session(settings)
+            return code
         return simulate(settings, args.scenario, args.date)
     except (ConfigError, CalendarError) as exc:
         print(f"Cannot start: {exc}", file=sys.stderr)
