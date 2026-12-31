@@ -397,7 +397,7 @@ A stage is finished when:
 - [x] Fix v1's rules so the bot's settings cannot change it; its recorded guesses are reproduced exactly
 - [x] Expand the bot's list to 10
 - [x] Add trial v2 and the side-by-side dashboard table
-- [ ] Run a paper session with 10 stocks
+- [x] Run a paper session with 10 stocks (2026-12-31): completed, no errors, no trades
 - [ ] Review Stage 1 together and decide on Stage 2
 
 Running costs for Stage 1: $0 for data. AI notes can cost up to about twice as much per run, within the same monthly limit.
@@ -441,7 +441,7 @@ Done before Phase 4 (AI research, optional) because it is more useful now.
 - [x] Read-only database connection, checked against Supabase
 - [x] Page with portfolio, positions, signals, orders, fills, risk events, sessions, backtests and costs
 - [x] Open it yourself and check it against a session report (2026-12-29: matched)
-- [ ] Watch it during a live paper session
+- [x] Watch it during a live paper session (2026-12-31)
 
 ## Phase 3 checklist
 
