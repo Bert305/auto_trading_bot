@@ -55,6 +55,7 @@ dashboard:
 research:                    # AI news notes; the bot never reads them
   provider: none             # none, ollama (free, on this computer) or anthropic (paid)
   model: ""
+  watchlist: [NVDA, SPY]
   max_articles_per_symbol: 10
   max_calls_per_day: 20
   monthly_cost_limit: "1.00" # dollars; a call that could pass this is not made

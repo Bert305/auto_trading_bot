@@ -132,6 +132,14 @@ def test_the_page_renders(settings, monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", [APP, str(config), "sqlite"])
 
     monkeypatch.setattr(data, "RESEARCH", tmp_path)
+    monkeypatch.setattr(data, "SCANNER", tmp_path / "scans")
+    (tmp_path / "scans").mkdir()
+    stock = {"symbol": "ZZZ", "name": "Zed", "price": 20.5, "dollars": 2e9, "atr": 0.03, "live": 1.0,
+             "spread_bps": 2.0, "together_with": 1, "status": "added", "reason": ""}
+    (tmp_path / "scans" / "2027-01-01.json").write_text(json.dumps({
+        "last_session": "2026-12-31", "funnel": [["All", 9]], "stocks": [stock],
+        "rejected": [stock | {"symbol": "BAD", "spread_bps": None, "reason": "no spread data"}],
+    }), encoding="utf-8")
     folders = tmp_path / "v1", tmp_path / "v2"
     monkeypatch.setattr(data, "SHADOW", folders)
     for folder, trades in zip(folders, (3, 7)):
@@ -152,6 +160,8 @@ def test_the_page_renders(settings, monkeypatch, tmp_path):
     assert any("[click](http://bad) **fact**" in t.value for t in page.text)  # not Markdown
     assert not any("bad" in m.value for m in page.markdown)
     assert {"report of v1", "report of v2"} <= {c.value for c in page.code}
+    assert any("ZZZ" in str(d.value.to_dict()) for d in page.dataframe)
+    assert any("no spread data" in str(d.value.to_dict()) for d in page.dataframe)
     assert any("7 of 250" in str(d.value.to_dict()) for d in page.dataframe)
     assert not page.exception and "no local database" in page.error[0].value
 

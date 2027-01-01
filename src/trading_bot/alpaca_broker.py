@@ -10,7 +10,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -250,16 +250,21 @@ class AlpacaMarketData:
 
     IEX is one exchange, so its prices can differ from the wider market and
     quiet symbols have missing bars. Validation then blocks entries.
+
+    The watched `symbols` are fetched together, once for each moment asked about.
     """
 
     def __init__(
         self, client: StockHistoricalDataClient, calendar: Calendar, interval: timedelta,
-        warmup_bars: int,
+        warmup_bars: int, symbols: Sequence[str] = (),
     ) -> None:
         self._client = client
         self._calendar = calendar
         self._interval = interval
         self._warmup = warmup_bars
+        self._symbols = tuple(symbols)
+        # The moment asked about, and its prices; None means "ask one by one".
+        self._together: tuple[datetime, dict[str, list[Any]] | None] | None = None
 
     def get_bars(self, symbol: str, now: datetime) -> list[Bar]:
         today = now.astimezone(ET).date()
@@ -268,16 +273,7 @@ class AlpacaMarketData:
             session = adjacent_session(self._calendar, first, -1)
             first = session.date
             bars_available += int((session.close - session.open) / self._interval)
-        request = StockBarsRequest(
-            symbol_or_symbols=symbol,
-            timeframe=TimeFrame(int(self._interval.total_seconds() // 60), TimeFrameUnit.Minute),
-            start=session.open, end=now, feed=DataFeed.IEX, adjustment=Adjustment.SPLIT,
-        )
-        try:
-            rows = self._client.get_stock_bars(request).data.get(symbol, [])
-        except (APIError, RequestException, ValueError, AttributeError) as exc:
-            log.warning("no bars for %s: %s", symbol, type(exc).__name__)
-            return []  # validation reports missing data and blocks entries
+        rows = self._rows(symbol, session.open, now)
         bars = []
         for row in rows:
             start = row.timestamp.astimezone(UTC)
@@ -290,3 +286,31 @@ class AlpacaMarketData:
                     ), int(row.volume))
                 )
         return bars
+
+    def _rows(self, symbol: str, start: datetime, now: datetime) -> list[Any]:
+        if symbol in self._symbols:
+            if self._together is None or self._together[0] != now:
+                try:
+                    self._together = now, self._fetch(list(self._symbols), start, now)
+                except APIError as exc:
+                    # One bad symbol must not hide the others, so ask for each by itself,
+                    # unless Alpaca said there were too many requests already.
+                    log.warning("no bars for the whole list: HTTP %s", exc.status_code)
+                    self._together = now, {} if exc.status_code == 429 else None
+                except (RequestException, ValueError, AttributeError) as exc:
+                    log.warning("no bars for any symbol: %s", type(exc).__name__)
+                    self._together = now, {}  # asking again one by one would only stall the bot
+            if (found := self._together[1]) is not None:
+                return found.get(symbol, [])
+        try:
+            return self._fetch(symbol, start, now).get(symbol, [])
+        except (APIError, RequestException, ValueError, AttributeError) as exc:
+            log.warning("no bars for %s: %s", symbol, type(exc).__name__)
+            return []  # validation reports missing data and blocks entries
+
+    def _fetch(self, symbols: str | list[str], start: datetime, now: datetime) -> dict[str, Any]:
+        return self._client.get_stock_bars(StockBarsRequest(
+            symbol_or_symbols=symbols,
+            timeframe=TimeFrame(int(self._interval.total_seconds() // 60), TimeFrameUnit.Minute),
+            start=start, end=now, feed=DataFeed.IEX, adjustment=Adjustment.SPLIT,
+        )).data

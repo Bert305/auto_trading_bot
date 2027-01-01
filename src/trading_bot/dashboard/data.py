@@ -23,6 +23,7 @@ from ..storage import DailyRecord, RiskEvent, RunRecord, SQLiteStorage, SqlStora
 
 BACKTESTS = PROJECT_ROOT / "data" / "backtests"
 RESEARCH = PROJECT_ROOT / "data" / "research"
+SCANNER = PROJECT_ROOT / "data" / "scanner"
 SHADOW = (PROJECT_ROOT / "data" / "shadow", PROJECT_ROOT / "data" / "shadow-v2")
 ROW_LIMIT = 500
 QUIET_AFTER = timedelta(minutes=15)  # the bot saves after every 5-minute bar
@@ -269,8 +270,8 @@ def _title(stem: str) -> str:
     return f"{TESTS[test]}, prices from {dates[0].year} to {dates[1].year}"
 
 
-def research_notes(folder: Path) -> dict[str, Any] | None:
-    """The newest saved AI notes, or None. Their text is untrusted: show it as plain text."""
+def latest_json(folder: Path) -> dict[str, Any] | None:
+    """The newest dated file, or None. AI notes are untrusted: show them as plain text."""
     files = sorted(folder.glob("????-??-??.json"))
     if not files:
         return None

@@ -10,7 +10,9 @@ from types import SimpleNamespace as NS
 import pytest
 from alpaca.trading.client import TradingClient
 from conftest import DAY, DIP, FIVE
+from alpaca.common.exceptions import APIError
 from fake_alpaca import FakeAlpaca
+from requests import RequestException
 
 from trading_bot import alpaca_broker, paper
 from trading_bot.alpaca_broker import AlpacaCalendar, AlpacaMarketData, AlpacaPaperBroker
@@ -245,6 +247,49 @@ def test_calendar_and_bar_filtering():
     bars = data.get_bars("X", day.open + timedelta(minutes=9))
     assert [b.start for b in bars] == [day.open]  # no pre-market, no unfinished bar
     assert bars[0].close == D("1.2")
+
+
+def bars_client(fail=lambda symbols: None):
+    """Counts requests. `fail` may return an error to raise for some symbols."""
+    asked = []
+
+    def get(request):
+        symbols = request.symbol_or_symbols
+        symbols = [symbols] if isinstance(symbols, str) else list(symbols)
+        asked.append(symbols)
+        if error := fail(symbols):
+            raise error
+        bar = NS(timestamp=SESSION.open, open=1.1, high=1.3, low=1.0, close=1.2, volume=5.0)
+        return NS(data={s: [bar] for s in symbols if s != "EMPTY"})
+
+    return NS(get_stock_bars=get), asked
+
+
+def test_watched_symbols_are_fetched_together_once_per_moment():
+    client, asked = bars_client()
+    data = AlpacaMarketData(client, CAL, FIVE, 21, ("X", "Y", "EMPTY"))
+    now = SESSION.open + FIVE
+    assert [len(data.get_bars(s, now)) for s in ("X", "Y", "EMPTY")] == [1, 1, 0]
+    assert asked == [["X", "Y", "EMPTY"]]
+    assert data.get_bars("X", now + FIVE) and len(asked) == 2  # never an old answer
+    assert data.get_bars("HELD", now) and asked[-1] == ["HELD"]  # no longer on the list
+
+
+@pytest.mark.parametrize("status, kept, requests", [(400, 1, 3), (429, 0, 1)])
+def test_one_bad_symbol_does_not_hide_the_others(status, kept, requests):
+    error = APIError("{}", NS(response=NS(status_code=status), request=None))
+    client, asked = bars_client(lambda symbols: error if "BAD" in symbols else None)
+    data = AlpacaMarketData(client, CAL, FIVE, 21, ("X", "BAD"))
+    now = SESSION.open + FIVE
+    assert [len(data.get_bars(s, now)) for s in ("X", "BAD")] == [kept, 0]
+    assert len(asked) == requests
+
+
+def test_a_dead_connection_is_not_retried_for_every_symbol():
+    client, asked = bars_client(lambda symbols: RequestException())
+    data = AlpacaMarketData(client, CAL, FIVE, 21, tuple("ABCDEFGH"))
+    assert not any(data.get_bars(s, SESSION.open + FIVE) for s in "ABCDEFGH")
+    assert len(asked) == 1
 
 
 # --- the real-time loop -------------------------------------------------------

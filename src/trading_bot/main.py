@@ -152,6 +152,14 @@ def shadow(settings: Settings, action: str) -> int:
     return 0
 
 
+def scan(settings: Settings) -> int:
+    from . import scanner
+
+    print("Checking every stock at Alpaca. This takes a few minutes.", flush=True)
+    print(scanner.run(settings))
+    return 0
+
+
 def practice_after_session(settings: Settings) -> None:
     """The trading session is over, so a problem here cannot affect it."""
     try:
@@ -272,6 +280,7 @@ def _parser() -> argparse.ArgumentParser:
                       default="develop")
     test.add_argument("--group", choices=("watchlist", "sectors"), default="watchlist")
     test.add_argument("--final-exam", action="store_true", help="confirm the one-time final test")
+    commands.add_parser("scan", help="suggest suitable stocks; changes nothing")
     ml = commands.add_parser("shadow", help="ML model practices on new days; places no orders")
     ml.add_argument("action", choices=("start", "update", "status"))
     commands.add_parser("dashboard", help="open the read-only page in your browser")
@@ -316,6 +325,8 @@ def main(argv: list[str] | None = None) -> int:
             return dashboard(settings, args.config)
         if args.command == "research":
             return research(settings, args.preview)
+        if args.command == "scan":
+            return scan(settings)
         if args.command == "shadow":
             return shadow(settings, args.action)
         if args.command == "backtest":

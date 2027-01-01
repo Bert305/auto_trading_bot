@@ -44,8 +44,12 @@ storage:
   kill_switch_path: data/KILL_SWITCH
 
 paper:
-  # Your choice of real symbols. If several signal at once, earlier ones go first.
-  watchlist: [SPY, QQQ, NVDA, TSLA, AMD, AAPL, AMZN, META, MSFT, IWM]
+  # From the stock filter on 2027-01-01. If several signal at once, earlier ones go first.
+  watchlist: [
+    SPY, QQQ, NVDA, TSLA, AMD, AAPL, AMZN, META, MSFT, IWM,
+    MU, AVGO, SNDK, GOOGL, LLY, CSCO, PLTR, ORCL, CRWV, MSTR,
+    NFLX, UNH, NBIS, IBIT, NOW, GDX, KRE, UBER, GE, HOOD,
+    C, XBI, GILD, BA, WFC, ADBE, T, IONQ, SCHW, LNG]
   poll_seconds: 5            # how often orders and stops are checked
   bar_delay_seconds: 10      # wait after each bar closes for its data to arrive
 
@@ -55,6 +59,7 @@ dashboard:
 research:                    # AI news notes; the bot never reads them
   provider: anthropic        # none, ollama (free, on this computer) or anthropic (paid)
   model: claude-opus-5-6
+  watchlist: [SPY, QQQ, NVDA, TSLA, AMD, AAPL, AMZN, META, MSFT, IWM]  # each one with news is a paid call
   max_articles_per_symbol: 10
   max_calls_per_day: 20
   monthly_cost_limit: "5.00" # dollars; a call that could pass this is not made

@@ -85,6 +85,7 @@ class DashboardConfig:
 class ResearchConfig:
     provider: str
     model: str
+    watchlist: tuple[str, ...]
     max_articles_per_symbol: int
     max_calls_per_day: int
     monthly_cost_limit: Decimal
@@ -170,7 +171,7 @@ def _validate(s: Settings) -> None:
     require(bool(s.watchlist), "watchlist must not be empty")
     if s.mode == "paper":
         require(bool(s.paper.watchlist), "paper mode needs at least one symbol in paper.watchlist")
-    for symbols in (s.watchlist, s.paper.watchlist):
+    for symbols in (s.watchlist, s.paper.watchlist, s.research.watchlist):
         require(len(set(symbols)) == len(symbols), "watchlist contains duplicates")
         require(all(w and w == w.strip().upper() for w in symbols), "symbols must be uppercase")
     # Each pass makes about 5 requests and Alpaca allows 200 per minute.

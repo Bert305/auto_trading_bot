@@ -89,8 +89,8 @@ def _page(settings: Settings, title: str, ledger_id: str) -> None:
     except LedgerError as exc:
         st.error(f"The saved fills do not add up: {exc}")
         view = None
-    names = ["Overview", "Trades", "Sessions and risk", "Backtests", "Costs", "AI notes", "ML practice"]
-    overview, trades, sessions, backtests, costs, notes, practice = st.tabs(names)
+    names = ["Overview", "Trades", "Sessions and risk", "Backtests", "Costs", "AI notes", "ML practice", "Scanner"]
+    overview, trades, sessions, backtests, costs, notes, practice, scanner = st.tabs(names)
     if view:
         with overview:
             _overview(settings, view, live=ledger_id == data.paper_ledger(settings))
@@ -106,6 +106,8 @@ def _page(settings: Settings, title: str, ledger_id: str) -> None:
         _notes(settings)
     with practice:
         _practice()
+    with scanner:
+        _scanner(settings)
 
 
 def _overview(settings: Settings, view: data.LedgerView, live: bool) -> None:
@@ -247,7 +249,7 @@ def _notes(settings: Settings) -> None:
     if "research" in st.session_state:
         worked, message = st.session_state.research
         st.text(message if worked else f"Not finished: {message}")
-    report = data.research_notes(data.RESEARCH)
+    report = data.latest_json(data.RESEARCH)
     if report is None:
         st.info("No AI notes yet. They are optional: see the AI notes section of README.md.")
         return
@@ -271,6 +273,35 @@ def _notes(settings: Settings) -> None:
                 "Headline": a["headline"], "Source": a["source"],
                 "Used": "No: contains text aimed at an AI" if a["held_back"] else "Yes",
             } for a in result["articles"]], "")
+
+
+def _scanner(settings: Settings) -> None:
+    scan = data.latest_json(data.SCANNER)
+    if scan is None:
+        st.info("No scan yet. Run the scan command in a terminal, outside market hours.")
+        return
+    st.caption(f"Stocks that are suitable to trade, from prices up to {scan['last_session']}. "
+               "This does not predict which will go up, and it never changes the bot's list.")
+    now = set(settings.paper.watchlist)
+
+    def rows(stocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{
+            "Symbol": s["symbol"], "Name": s["name"],
+            "Bot watches it": "Yes" if s["symbol"] in now else "No",
+            "Price": _money(Decimal(str(s["price"]))),
+            "Traded per day": f"${s['dollars'] / 1e9:.1f}B", "Moves per day": f"{s['atr']:.1%}",
+            "Spread": "" if s["spread_bps"] is None else f"{s['spread_bps'] / 100:.3f}%",
+            "Live prices": f"{s['live']:.0%}" if s["live"] else "",
+            "Moves together with": s["together_with"], "Refused because": s["reason"],
+        } for s in stocks]
+
+    _table([{k: v for k, v in r.items() if k != "Refused because"} for r in rows(scan["stocks"])],
+           "No stock passed.")
+    with st.expander("How the list was narrowed down"):
+        _table([{"Filter": label, "Stocks left": count} for label, count in scan["funnel"]], "")
+    with st.expander("Refused at the last steps"):
+        _table([{k: v for k, v in r.items() if k not in ("Bot watches it", "Moves together with")}
+                for r in rows(scan["rejected"])], "None.")
 
 
 def _practice() -> None:

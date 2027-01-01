@@ -98,7 +98,7 @@ def _cache_key(config: ResearchConfig, prompt: str) -> str:
 def preview(settings: Settings, fetch: Fetch = news.fetch, now: datetime | None = None) -> str:
     now = now or SystemClock().now()
     config, total, lines = settings.research, Decimal(0), []
-    found = fetch(settings.paper.watchlist, _since(now), config.max_articles_per_symbol)
+    found = fetch(settings.research.watchlist, _since(now), config.max_articles_per_symbol)
     for symbol, articles in found.items():
         usable = [a for a in articles if not a.suspicious]
         lines.append(f"\n{symbol}: {len(usable)} article(s), {len(articles) - len(usable)} held back")
@@ -121,7 +121,7 @@ def run(
         raise ConfigError("research.provider is none; choose ollama or anthropic in settings.yaml")
     usage, spent = Usage(folder / "usage.jsonl"), Decimal(0)
     results = []
-    found = fetch(settings.paper.watchlist, _since(now), config.max_articles_per_symbol)
+    found = fetch(settings.research.watchlist, _since(now), config.max_articles_per_symbol)
     for symbol, articles in found.items():
         usable = [a for a in articles if not a.suspicious]
         result: dict[str, Any] = {

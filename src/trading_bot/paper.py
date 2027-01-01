@@ -64,7 +64,7 @@ def run_paper(
         strategy = settings.strategy
         interval = timedelta(minutes=strategy.bar_minutes)
         warmup = max(strategy.lookback_bars + 1, strategy.ma_filter_bars)
-        data = AlpacaMarketData(data_client, calendar, interval, warmup)
+        data = AlpacaMarketData(data_client, calendar, interval, warmup, settings.watchlist)
         strategy_id = f"{strategy.id}:paper"  # the same ledger every day
         with closing(open_storage(settings, strategy_id)) as storage:
             engine = TradingEngine(

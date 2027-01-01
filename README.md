@@ -108,6 +108,7 @@ Run each as `python -m trading_bot <command>`.
 | `backtest download` / `backtest run` | Replays past prices (see Backtesting) |
 | `dashboard` | Opens the read-only page (see Dashboard) |
 | `research --preview` / `research` | Optional AI notes on watchlist news (see AI notes) |
+| `scan` | Suggests suitable stocks for the bot to watch; changes nothing |
 | `shadow start` / `update` / `status` | Machine learning practice on new days; places no orders |
 | `kill-switch on` / `off` / `status` | Blocks new entries, including in simulations |
 
@@ -137,6 +138,7 @@ The engine runs a full pass after every completed 5-minute bar. In paper mode it
 | `reconciliation.py` | Makes local records match the broker; the only way fills are recorded |
 | `storage.py` | Storage interface, the queries both databases share, and SQLite |
 | `postgres_storage.py` | Supabase connection, transactions and security checks |
+| `scanner.py` | Suggests suitable stocks; the bot never reads its result |
 | `engine.py` | Runs the steps in order and keeps every position protected |
 | `dashboard/` | The read-only page: `data.py` loads and calculates, `app.py` displays |
 | `agents/` | Optional AI news notes: `news.py` reads, `model.py` asks within limits, `research.py` checks and saves |
@@ -361,6 +363,27 @@ docker stop trading-bot-test-db
 
 `data/` holds the log, the kill-switch file and any SQLite database, and is gitignored. Each simulation has its own ledger, so runs do not affect each other. Older SQLite simulations are not copied to Supabase.
 
+## Stock filter
+
+```powershell
+.\.venv\Scripts\python.exe -m trading_bot scan
+```
+
+It checks every stock at Alpaca and suggests a list of up to 40, including the ones the bot already watches. It takes about 2 minutes, is free, and only runs outside market hours. It answers "can this be traded cheaply and reliably?", not "will it go up?".
+
+| Rule | Why |
+|---|---|
+| Listed, tradable, fractional shares, $10 or more | The bot buys up to $50 at a time |
+| $500M or more traded a day | Easy to buy and sell |
+| Average true range of 2% or more | It moves enough to cover costs |
+| No leveraged, inverse or volatility funds | The project allows no leverage. They are recognized by name, so check the list |
+| A full year of prices under the same company | Tickers get reused, and new stocks have little history |
+| At least 95% of the free live prices present | The bot refuses to buy when prices are missing |
+| Spread of 0.05% or less | Keeps real costs within what the backtests assume |
+| Moves together with at most 5 others when added | So the list is not one big bet |
+
+The bot's own stocks stay on the list even if they fail a rule. The rules are in `scanner.py`. The result is saved in `data/scanner` and shown on the dashboard's Scanner tab. **It never changes what the bot trades**: to use it, copy the list into `config/settings.yaml` yourself. AI notes have their own shorter list under `research`, because each stock with news is a paid call.
+
 ## Roadmap: market scanner and strategy research
 
 Goal: find out whether choosing from more stocks, with costs taken into account, can beat the results so far. It grows in stages, and each needs the owner's approval before it starts. Finishing a stage means the tools work, not that a strategy makes money.
@@ -398,7 +421,17 @@ A stage is finished when:
 - [x] Expand the bot's list to 10
 - [x] Add trial v2 and the side-by-side dashboard table
 - [x] Run a paper session with 10 stocks (2026-12-31): completed, no errors, no trades
-- [ ] Review Stage 1 together and decide on Stage 2
+- [x] Review Stage 1 together: approved by the owner on 2027-01-01
+
+### Stage 2 checklist
+
+- [x] 2A: stock filter, real spreads, Scanner tab, and live prices fetched in one request (2027-01-01). Typical spread cost: 0.01% per side, against 0.05% assumed
+- [x] Switch the bot to the 40 filtered stocks (2027-01-01); AI notes stay on the first 10
+- [ ] Run paper sessions with 40 stocks
+- [ ] 2B (not approved yet): one test of smaller dips, sized to each stock's normal moves
+- [ ] 2C (not approved yet): ML trial v3 on the filtered list
+
+Running costs for Stage 2A: $0.
 
 Running costs for Stage 1: $0 for data. AI notes can cost up to about twice as much per run, within the same monthly limit.
 
